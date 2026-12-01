@@ -125,13 +125,19 @@
         <input id="campaignYear" type="number" min="2024" max="2100"
           class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none">
       </div>
-      <div class="flex gap-2">
+      <div class="flex gap-2 flex-wrap">
         <button id="openBtn" onclick="setCampaign(true)"
           class="flex-1 px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700">Open selection</button>
-        <button id="closeBtn" onclick="setCampaign(false)"
-          class="flex-1 px-4 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 hidden">Close</button>
+        <button id="startApprovalBtn" onclick="startApproval()"
+          class="flex-1 px-4 py-2 bg-amber-600 text-white rounded-lg hover:bg-amber-700 hidden">Start approval</button>
+        <button id="reopenBtn" onclick="setCampaign(true)"
+          class="flex-1 px-4 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 hidden">Reopen selections</button>
       </div>
     </div>
+
+    <!-- Phase indicator: Selecting → In review → Published -->
+    <div id="phaseSteps" class="mt-5 flex items-center gap-2 text-xs font-medium"></div>
+    <p id="phaseHint" class="mt-2 text-xs text-gray-500"></p>
   </div>
 
   </div><!-- /tab-setup -->
@@ -567,19 +573,59 @@ async function refresh() {
   document.getElementById('defYear').textContent = STATE.campaign_year ? ('· ' + STATE.campaign_year) : '';
   const yr = document.getElementById('campaignYear');
   if (!yr.value) yr.value = STATE.campaign_year || (STATE.live_year + 1);
+
+  // Published = this campaign year is now the live year (the swap has happened).
+  const published = STATE.campaign_year && STATE.live_year === STATE.campaign_year;
+  const phase = published ? 'published' : (STATE.phase || 'idle');  // selecting|review|published|idle
+
   const badge = document.getElementById('stateBadge');
-  if (STATE.campaign_open) {
-    badge.textContent = 'Open · ' + STATE.campaign_year;
+  const openBtn = document.getElementById('openBtn');
+  const startBtn = document.getElementById('startApprovalBtn');
+  const reopenBtn = document.getElementById('reopenBtn');
+  [openBtn, startBtn, reopenBtn].forEach(b => b.classList.add('hidden'));
+
+  if (phase === 'selecting') {
+    badge.textContent = 'Selecting · ' + STATE.campaign_year;
     badge.className = 'px-3 py-1 rounded-full text-sm font-medium bg-green-100 text-green-700';
-    document.getElementById('openBtn').textContent = 'Update year';
-    document.getElementById('closeBtn').classList.remove('hidden');
+    openBtn.textContent = 'Update year'; openBtn.classList.remove('hidden');
+    startBtn.classList.remove('hidden');
+  } else if (phase === 'review') {
+    badge.textContent = 'In review · ' + STATE.campaign_year;
+    badge.className = 'px-3 py-1 rounded-full text-sm font-medium bg-amber-100 text-amber-700';
+    reopenBtn.classList.remove('hidden');
+  } else if (phase === 'published') {
+    badge.textContent = 'Published · ' + STATE.campaign_year;
+    badge.className = 'px-3 py-1 rounded-full text-sm font-medium bg-indigo-100 text-indigo-700';
+    openBtn.textContent = 'Open new cycle'; openBtn.classList.remove('hidden');
   } else {
-    badge.textContent = STATE.campaign_year ? ('Closed · ' + STATE.campaign_year) : 'No campaign';
+    badge.textContent = STATE.campaign_year ? ('Ready · ' + STATE.campaign_year) : 'No campaign';
     badge.className = 'px-3 py-1 rounded-full text-sm font-medium bg-gray-100 text-gray-600';
-    document.getElementById('openBtn').textContent = 'Open selection';
-    document.getElementById('closeBtn').classList.add('hidden');
+    openBtn.textContent = 'Open selection'; openBtn.classList.remove('hidden');
   }
+  renderPhaseSteps(phase);
   await Promise.all([loadProgress(), loadReviews(), loadPubPreview()]);
+}
+
+function renderPhaseSteps(phase) {
+  const steps = [
+    { key: 'selecting', label: '1 · Selecting' },
+    { key: 'review', label: '2 · In review' },
+    { key: 'published', label: '3 · Published' },
+  ];
+  const order = { idle: -1, selecting: 0, review: 1, published: 2 };
+  const cur = order[phase] ?? -1;
+  document.getElementById('phaseSteps').innerHTML = steps.map((s, i) => {
+    const active = cur === i, done = cur > i;
+    const cls = active ? 'bg-indigo-600 text-white' : (done ? 'bg-indigo-100 text-indigo-700' : 'bg-gray-100 text-gray-400');
+    return `<span class="px-2.5 py-1 rounded-full ${cls}">${s.label}</span>${i < steps.length - 1 ? '<span class="text-gray-300">→</span>' : ''}`;
+  }).join('');
+  const hints = {
+    selecting: 'Members are choosing their departments. Click “Start approval” to lock selections and begin reviewing.',
+    review: 'Selections are locked — members can no longer change them. Approve/reject in the Review tab, then finalise & publish. “Reopen selections” reverts to selecting.',
+    published: 'Results are live. Open a new cycle to start the next year.',
+    idle: 'Set a campaign year and open selection to begin.',
+  };
+  document.getElementById('phaseHint').textContent = hints[phase] || '';
 }
 
 async function setCampaign(open) {
@@ -589,6 +635,13 @@ async function setCampaign(open) {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ year, open })
   });
+  await refresh();
+}
+
+async function startApproval() {
+  if (!confirm('Lock selections and start the approval process?\n\nMembers will no longer be able to select or change their departments. Results stay unpublished until you finalise & publish.')) return;
+  const res = await fetch('/api/admin/selection/start-approval', { method: 'POST' });
+  if (!res.ok) { const e = await res.json().catch(() => ({})); alert(e.detail || 'Could not start approval'); return; }
   await refresh();
 }
 

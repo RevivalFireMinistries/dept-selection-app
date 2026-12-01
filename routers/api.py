@@ -3538,6 +3538,10 @@ def unpublish_results(request: Request = None, db: Session = Depends(get_db)):
 
 SELECTION_CAMPAIGN_YEAR_KEY = "selectionCampaignYear"
 SELECTION_CAMPAIGN_OPEN_KEY = "selectionCampaignOpen"
+# "In review": selections are locked (members can no longer pick) while admins
+# approve, but results are NOT yet published. A middle phase between open and
+# published. Cleared when a cycle is (re)opened or published.
+SELECTION_REVIEW_STARTED_KEY = "selectionReviewStarted"
 
 
 def _get_setting_value(db: Session, key: str, default: str = "") -> str:
@@ -3562,11 +3566,15 @@ def _current_live_year(db: Session) -> int:
 
 def _campaign_state(db: Session) -> dict:
     open_ = _get_setting_value(db, SELECTION_CAMPAIGN_OPEN_KEY, "false") == "true"
+    review = _get_setting_value(db, SELECTION_REVIEW_STARTED_KEY, "false") == "true"
     try:
         year = int(_get_setting_value(db, SELECTION_CAMPAIGN_YEAR_KEY, "") or 0) or None
     except (ValueError, TypeError):
         year = None
-    return {"open": open_, "year": year}
+    # Phase: members may pick only while "selecting"; "review" means locked for
+    # approval, not yet published; "idle" means no cycle running.
+    phase = "selecting" if open_ else ("review" if review else "idle")
+    return {"open": open_, "year": year, "review": review, "phase": phase}
 
 
 def _validate_department_choice(db: Session, dept_ids: list) -> list:
@@ -3653,6 +3661,8 @@ def portal_selection(request: Request, db: Session = Depends(get_db)):
     is_approved = any(s["status"] == "approved" for s in my_selection)
     return {
         "campaign_open": state["open"],
+        "phase": state["phase"],              # selecting | review | idle
+        "in_review": state["review"],         # locked for approval, not published
         "year": state["year"],
         "live_year": _current_live_year(db),
         "current_departments": current,
@@ -3935,6 +3945,8 @@ def admin_selection_state(request: Request, db: Session = Depends(get_db)):
     return {
         "campaign_open": state["open"],
         "campaign_year": state["year"],
+        "phase": state["phase"],
+        "review": state["review"],
         "live_year": _current_live_year(db),
         "published_at": _get_setting_value(db, "publishedAt", ""),
     }
@@ -3950,13 +3962,36 @@ def admin_selection_campaign(data: dict = Body(...), request: Request = None, db
         except (ValueError, TypeError):
             raise HTTPException(status_code=400, detail="year must be a number")
     if "open" in data:
-        _set_setting_value(db, SELECTION_CAMPAIGN_OPEN_KEY, "true" if data.get("open") else "false")
+        opening = bool(data.get("open"))
+        _set_setting_value(db, SELECTION_CAMPAIGN_OPEN_KEY, "true" if opening else "false")
+        # Opening (or reopening) a cycle always returns it to the selecting phase.
+        if opening:
+            _set_setting_value(db, SELECTION_REVIEW_STARTED_KEY, "false")
     db.commit()
     state = _campaign_state(db)
     _log_admin_action(request, db, "selection_campaign_update", "settings", None,
                       f"Campaign year={state['year']} open={state['open']}")
     db.commit()
-    return {"success": True, "campaign_open": state["open"], "campaign_year": state["year"]}
+    return {"success": True, "campaign_open": state["open"], "campaign_year": state["year"],
+            "phase": state["phase"]}
+
+
+@router.post("/admin/selection/start-approval")
+def admin_selection_start_approval(request: Request = None, db: Session = Depends(get_db)):
+    """Lock the cycle for approval: members can no longer select, but results are
+    NOT published yet. Moves the campaign from 'selecting' to 'review'."""
+    _require_committee_or_admin(request, db)
+    state = _campaign_state(db)
+    if not state["year"]:
+        raise HTTPException(status_code=400, detail="No campaign to lock")
+    _set_setting_value(db, SELECTION_CAMPAIGN_OPEN_KEY, "false")
+    _set_setting_value(db, SELECTION_REVIEW_STARTED_KEY, "true")
+    db.commit()
+    _log_admin_action(request, db, "selection_start_approval", "settings", None,
+                      f"Locked campaign {state['year']} for approval (no more selections)")
+    db.commit()
+    state = _campaign_state(db)
+    return {"success": True, "phase": state["phase"], "campaign_year": state["year"]}
 
 
 @router.get("/admin/selection/progress")
@@ -4377,6 +4412,7 @@ def admin_selection_publish(request: Request = None, db: Session = Depends(get_d
     # 5. Advance the live year, close the campaign, stamp publishedAt.
     _set_setting_value(db, "selectionYear", str(campaign_year))
     _set_setting_value(db, SELECTION_CAMPAIGN_OPEN_KEY, "false")
+    _set_setting_value(db, SELECTION_REVIEW_STARTED_KEY, "false")  # cycle is done
     _set_setting_value(db, "publishedAt", now.isoformat())
     db.commit()
 

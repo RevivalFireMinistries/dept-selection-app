@@ -66,6 +66,13 @@
                     <button @click="tab='departments'" class="mt-3 px-4 py-2 text-white text-sm font-semibold rounded-lg" style="background-color: var(--color-ink);">Make my selection</button>
                 </section>
 
+                <!-- Selections locked for approval — members can no longer change them -->
+                <section x-show="selection.in_review" x-cloak class="bg-white rounded-2xl shadow-sm p-5" style="border: 1px solid var(--color-border);">
+                    <div class="text-[10px] uppercase tracking-[0.2em] font-semibold" style="color: var(--color-ember);">Under review</div>
+                    <p class="font-display text-lg mt-1 leading-tight" style="color: var(--color-ink);">Selections for <span x-text="selection.year"></span> are closed</p>
+                    <p class="text-xs mt-1" style="color: var(--color-mute);">Our leaders are reviewing everyone's choices. You'll be notified once the results are published — your current departments stay as they are until then.</p>
+                </section>
+
                 <!-- Leading a department — for a current or staged (incoming) HOD while a
                      cycle is open. Shows who's joining their department for the new year,
                      pending included, right on the dashboard until results are published. -->
@@ -2296,7 +2303,7 @@ function memberPortal() {
         _pushPromptTick: 0,  // bumped to force re-render of shouldShowPushPrompt()
 
         // Department selection campaign (new year)
-        selection: { loaded: false, campaign_open: false, year: null, live_year: null, current_departments: [], my_selection: [], is_approved: false, has_selection: false, max_departments: 3 },
+        selection: { loaded: false, campaign_open: false, in_review: false, phase: 'idle', year: null, live_year: null, current_departments: [], my_selection: [], is_approved: false, has_selection: false, max_departments: 3 },
         selDepartments: null,   // {categories:[], uncategorized:[]} lazy-loaded when open
         selPicks: [],           // dept ids the member is choosing
         selNoteOpen: {},        // dept id -> note manually expanded
