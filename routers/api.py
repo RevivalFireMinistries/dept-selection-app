@@ -331,6 +331,50 @@ def _notify_admin_central_sync_failed(member: Member, error: str, db: Session) -
         print(f"[register] admin notify error: {e}")
 
 
+def _send_member_linked_welcome(member: Member, db: Session) -> None:
+    """Welcome a member once their portal account is linked to the central
+    directory, so they know they can sign in. Adapts to whether they've set a
+    password yet. Best-effort; idempotent per (member, external id)."""
+    try:
+        if not member or not (member.email or "").strip():
+            return
+        from notifications.channels.rfm_notify import RfmNotifyChannel
+        ch = RfmNotifyChannel()
+        if not ch.is_configured():
+            return
+        app_url = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or os.getenv("APP_URL") or "").strip()
+        if app_url and not app_url.startswith("http"):
+            app_url = "https://" + app_url
+        app_url = app_url.rstrip("/")
+        link = f'<a href="{app_url}/">{app_url}</a>' if app_url else "the members' portal"
+        if member.password_hash:
+            how = (f"<p>You can sign in now at {link} using your phone number "
+                   f"(<b>{member.phone}</b>) and your password.</p>")
+        else:
+            how = (f"<p>To start, open {link}, choose <b>Forgot password</b>, and "
+                   f"enter your phone number (<b>{member.phone}</b>). We'll email you "
+                   f"a link to set a password, and then you can sign in.</p>")
+        subject = "Welcome to the RFM Members' Portal — you can sign in now"
+        html = f"""
+        <p>Hi {member.full_name or 'there'},</p>
+        <p>Your membership is now connected to the RFM Members' Portal. 🎉</p>
+        {how}
+        <p>From the portal you can choose the departments you serve in, see your
+        meetings, and keep your details up to date.</p>
+        """.strip()
+        ch.send(
+            recipient=member.email.strip(),
+            subject=subject,
+            body=html,
+            event_code="portal.member_linked_welcome",
+            recipient_id=member.id,
+            recipient_name=member.full_name,
+            idempotency_key=f"linked-welcome:{member.id}:{member.external_member_id}",
+        )
+    except Exception as e:
+        print(f"[link] welcome email error: {e}")
+
+
 @router.get("/public/assemblies")
 def public_list_assemblies(db: Session = Depends(get_db)):
     """Assemblies available for registration. Pulled live from the central
@@ -12274,17 +12318,21 @@ def admin_rfm_sync_match_all(request: Request, data: dict = Body(default={}), db
     summary = {"matched": 0, "ambiguous": 0, "unmatched": 0, "errors": 0, "skipped": 0, "enriched": 0}
     errors_sample = []
     enrichment_sample = []
+    newly_linked = []
     from datetime import datetime as _dt
 
     for m in members:
         result = _rfm.match_local_member(m, db=db)
         status = result.get("status")
         if status == "matched":
+            was_linked = bool(m.external_member_id)
             m.external_member_id = result.get("external_id")
             m.external_assembly_id = result.get("assembly_id")
             m.external_match_status = "matched"
             m.external_synced_at = _dt.utcnow()
             summary["matched"] += 1
+            if not was_linked:
+                newly_linked.append(m.id)
             # Enrichment: push fields the API was missing where we have valid
             # values (validated SA mobile / email). Never pushes invalid data.
             hint = result.get("enrich_hint") or {}
@@ -12323,11 +12371,17 @@ def admin_rfm_sync_match_all(request: Request, data: dict = Body(default={}), db
         + (" (forced)" if force else ""),
     )
     db.commit()
+    # Welcome everyone newly linked so they know they can sign in now.
+    for mid in newly_linked:
+        m = db.query(Member).filter(Member.id == mid).first()
+        if m:
+            _send_member_linked_welcome(m, db)
     return {
         "summary": summary,
         "errors_sample": errors_sample,
         "enrichment_sample": enrichment_sample,
         "scanned": len(members),
+        "welcomed": len(newly_linked),
     }
 
 
@@ -12434,6 +12488,7 @@ def admin_rfm_sync_confirm(request: Request, data: dict = Body(...), db: Session
         raise HTTPException(status_code=404, detail="Member not found")
 
     from datetime import datetime as _dt
+    was_linked = bool(member.external_member_id)
     member.external_member_id = external_id
     if assembly_id:
         member.external_assembly_id = str(assembly_id)
@@ -12514,6 +12569,9 @@ def admin_rfm_sync_confirm(request: Request, data: dict = Body(...), db: Session
         + (f" (pulled from API: {', '.join(pulled_fields)})" if pulled_fields else ""),
     )
     db.commit()
+    # Newly linked → welcome them so they know they can sign in now.
+    if not was_linked:
+        _send_member_linked_welcome(member, db)
     return {
         "success": True,
         "member_id": member.id,
