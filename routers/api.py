@@ -418,6 +418,7 @@ def register_member(
     external_member_id: Optional[str] = None
     external_assembly_id: Optional[str] = assembly_id or None
     central_error: Optional[str] = None
+    linked_existing = False
     if _rfm.is_enabled(db) and _rfm.is_configured(db) and assembly_id:
         canonical_phone = _rfm.to_sa_canonical_mobile(phone) or phone
         payload = {
@@ -443,6 +444,25 @@ def register_member(
         except Exception as e:
             central_error = str(e)
 
+        # The create fails when the person ALREADY exists centrally (common:
+        # someone an admin added to rfm-database, now self-registering). That's
+        # not an error to escalate — link the local row to the existing central
+        # record instead of emailing admins. Only a confident phone+name match
+        # links; an ambiguous hit still falls through to the admin notice.
+        if central_error and not external_member_id:
+            try:
+                from types import SimpleNamespace
+                probe = SimpleNamespace(phone=phone, full_name=full_name, email=email)
+                m = _rfm.match_local_member(probe, db=db)
+                if m.get("status") == "matched" and m.get("external_id"):
+                    external_member_id = str(m["external_id"])
+                    if m.get("assembly_id"):
+                        external_assembly_id = str(m["assembly_id"])
+                    central_error = None  # resolved by linking — no alert needed
+                    linked_existing = True
+            except Exception as e:
+                print(f"[register] central match-after-duplicate failed: {e}")
+
     # Build local row
     token = secrets.token_urlsafe(32)
     member = Member(
@@ -464,6 +484,8 @@ def register_member(
     note = "New self-registration"
     if central_error:
         note += f" (central sync FAILED: {central_error[:200]})"
+    elif linked_existing:
+        note += f" — linked to EXISTING central member {external_member_id}"
     elif external_member_id:
         note += f" — linked to central {external_member_id}"
     _log_member_action(request, db, member, "register", "member", member.id, note)
