@@ -4537,13 +4537,43 @@ def _leadership_report_data(db: Session, year: Optional[int] = None) -> dict:
     leadership + selection history snapshots. Both exports use this so they can
     never diverge."""
     live_year = _current_live_year(db)
-    yr = year or live_year
+    camp = _campaign_state(db)
+    camp_year = camp["year"] if camp.get("open") else None
+    # Default (no explicit year): during an open campaign, cross-check the DRAFT
+    # that publishing will make live; otherwise the current live structure.
+    yr = year or camp_year or live_year
+    draft = (camp_year is not None and yr == camp_year)
 
     def _person(m):
         return {"name": m.full_name, "phone": m.phone or ""} if m else None
 
     rows = []
-    if yr == live_year:
+    if draft:
+        # What publishing <yr> WILL make live: the staged (incoming) leader/vice,
+        # falling back to the current one where nothing is staged, and the
+        # approved <yr> campaign picks as members. This is what admins must
+        # cross-check BEFORE publishing — not the outgoing year's live roster.
+        depts = db.query(Department).options(
+            joinedload(Department.hod), joinedload(Department.vice),
+            joinedload(Department.pending_hod), joinedload(Department.pending_vice),
+        ).filter(Department.is_active == True).order_by(Department.name).all()  # noqa: E712
+        sels = db.query(DepartmentSelection).options(
+            joinedload(DepartmentSelection.member)
+        ).filter(DepartmentSelection.year == yr, DepartmentSelection.status == "approved").all()
+        by_dept: Dict[int, list] = {}
+        for s in sels:
+            if s.member:
+                by_dept.setdefault(s.department_id, []).append(s.member)
+        for d in depts:
+            leader = d.pending_hod or d.hod
+            vice = d.pending_vice or d.vice
+            lead_ids = {m.id for m in (leader, vice) if m}
+            members = sorted(
+                [_person(m) for m in by_dept.get(d.id, []) if m.id not in lead_ids],
+                key=lambda x: (x["name"] or "").lower())
+            rows.append({"department": d.name, "leader": _person(leader),
+                         "vice": _person(vice), "members": members})
+    elif yr == live_year:
         depts = db.query(Department).options(
             joinedload(Department.hod), joinedload(Department.vice),
             joinedload(Department.member_departments).joinedload(MemberDepartment.member),
@@ -4583,7 +4613,7 @@ def _leadership_report_data(db: Session, year: Optional[int] = None) -> dict:
                 key=lambda x: (x["name"] or "").lower())
             rows.append({"department": d.name, "leader": _person(leader),
                          "vice": _person(vice), "members": members})
-    return {"year": yr, "departments": rows}
+    return {"year": yr, "draft": draft, "departments": rows}
 
 
 @router.get("/admin/leadership/export.xlsx")
@@ -4596,9 +4626,10 @@ def admin_leadership_export_xlsx(year: Optional[int] = Query(None),
     from openpyxl.styles import Font
     data = _leadership_report_data(db, year)
     yr = data["year"]
+    draft = data.get("draft")
     wb = Workbook()
     ws = wb.active
-    ws.title = f"Leadership {yr}"
+    ws.title = f"Leadership {yr}{' (draft)' if draft else ''}"[:31]
     ws.append(["Year", "Department", "Role", "Full Name", "Phone"])
     for c in range(1, 6):
         ws.cell(row=1, column=c).font = Font(bold=True)
@@ -4618,7 +4649,7 @@ def admin_leadership_export_xlsx(year: Optional[int] = Query(None),
     return StreamingResponse(
         output,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=leadership-{yr}-{today}.xlsx"},
+        headers={"Content-Disposition": f"attachment; filename=leadership-{yr}{'-draft' if draft else ''}-{today}.xlsx"},
     )
 
 
@@ -4638,16 +4669,19 @@ def admin_leadership_export_pdf(year: Optional[int] = Query(None),
 
     data = _leadership_report_data(db, year)
     yr = data["year"]
+    draft = data.get("draft")
+    title = f"{yr} Department Leadership" + (" (draft)" if draft else "")
     buf = BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=14 * mm, rightMargin=14 * mm,
-                            topMargin=16 * mm, bottomMargin=16 * mm,
-                            title=f"{yr} Department Leadership")
+                            topMargin=16 * mm, bottomMargin=16 * mm, title=title)
     styles = getSampleStyleSheet()
     h_dept = ParagraphStyle("hdept", parent=styles["Heading2"], spaceBefore=8, spaceAfter=2)
     story = [
-        Paragraph(f"<b>{yr} Department Leadership</b>", styles["Title"]),
-        Paragraph(f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · "
-                  f"{len(data['departments'])} departments", styles["Normal"]),
+        Paragraph(f"<b>{title}</b>", styles["Title"]),
+        Paragraph(
+            (f"<font color='#b45309'><b>Draft — not yet published.</b></font> " if draft else "")
+            + f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · "
+            f"{len(data['departments'])} departments", styles["Normal"]),
         Spacer(1, 6 * mm),
     ]
     for d in data["departments"]:
@@ -4691,7 +4725,7 @@ def admin_leadership_export_pdf(year: Optional[int] = Query(None),
     today = datetime.now().strftime("%Y-%m-%d")
     return StreamingResponse(
         buf, media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=leadership-{yr}-{today}.pdf"},
+        headers={"Content-Disposition": f"attachment; filename=leadership-{yr}{'-draft' if draft else ''}-{today}.pdf"},
     )
 
 

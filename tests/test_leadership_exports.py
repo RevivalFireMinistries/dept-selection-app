@@ -9,7 +9,7 @@ import pytest
 
 from openpyxl import load_workbook
 
-from models import Department, MemberDepartment
+from models import Department, MemberDepartment, DepartmentSelection
 
 
 @pytest.fixture
@@ -79,3 +79,51 @@ def test_leadership_exports_require_auth(client):
     client.cookies.clear()
     assert client.get("/api/admin/leadership/export.xlsx").status_code in (401, 403)
     assert client.get("/api/admin/leadership/export.pdf").status_code in (401, 403)
+
+
+def test_default_export_shows_the_campaign_DRAFT_not_the_previous_year(
+        db, client, make_member, settings_value, admin_login):
+    """During an open campaign, the default export must reflect what publishing
+    WILL make live (staged leaders + approved campaign picks) — not the current
+    (previous) live year's roster."""
+    settings_value("selectionYear", "2040")           # current live
+    settings_value("selectionCampaignYear", "2041")   # open campaign
+    settings_value("selectionCampaignOpen", "true")
+
+    leader_2040 = make_member(full_name="Old Year Leader", phone="0820000041")
+    member_2040 = make_member(full_name="Old Year Member", phone="0820000042")
+    incoming_2041 = make_member(full_name="New Year Leader", phone="0820000043")
+    joiner_2041 = make_member(full_name="New Year Joiner", phone="0820000044")
+
+    d = Department(name="Draft Test Dept", hod_member_id=leader_2040.id)
+    db.add(d)
+    db.commit()
+    db.refresh(d)
+    db.add(MemberDepartment(member_id=member_2040.id, department_id=d.id,
+                            source="member", status="approved"))      # 2040 live roster
+    d.pending_hod_member_id = incoming_2041.id                         # staged 2041 leader
+    db.add(DepartmentSelection(year=2041, member_id=joiner_2041.id, department_id=d.id,
+                               status="approved", source="member"))    # approved 2041 pick
+    db.commit()
+
+    try:
+        r = client.get("/api/admin/leadership/export.xlsx")  # no year → draft
+        assert r.status_code == 200, r.text
+        assert "draft" in r.headers["content-disposition"]
+        wb = load_workbook(io.BytesIO(r.content))
+        ws = wb.active
+        rows = [[c.value for c in row] for row in ws.iter_rows(min_row=2)]
+        dept_rows = [row for row in rows if row[1] == "Draft Test Dept"]
+        pairs = {(row[2], row[3]) for row in dept_rows}
+        assert ("Leader", "New Year Leader") in pairs        # staged 2041 leader shown
+        assert ("Member", "New Year Joiner") in pairs        # approved 2041 pick shown
+        assert ("Leader", "Old Year Leader") not in pairs    # NOT the previous year's
+        assert ("Member", "Old Year Member") not in pairs
+        assert all(row[0] == 2041 for row in dept_rows)      # year column is 2041
+    finally:
+        db.query(DepartmentSelection).filter(DepartmentSelection.department_id == d.id).delete()
+        db.query(MemberDepartment).filter(MemberDepartment.department_id == d.id).delete()
+        obj = db.query(Department).filter(Department.id == d.id).first()
+        if obj:
+            db.delete(obj)
+        db.commit()
