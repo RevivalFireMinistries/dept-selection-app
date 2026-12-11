@@ -60,7 +60,7 @@ def linked_department(db):
         db.commit()
 
 
-def test_set_hod_pushes_leader_id_to_central(db, client, linked_department, make_member, central_on):
+def test_set_hod_pushes_leader_id_to_central(db, client, linked_department, make_member, central_on, admin_login):
     leader = make_member(full_name="Linked Leader")
     leader.external_member_id = "MEM-EXT-LEADER"
     db.commit()
@@ -84,7 +84,7 @@ def test_set_vice_pushes_vice_id_to_central(db, client, linked_department, make_
     assert body["central_sync"]["unlinked"] == []
 
 
-def test_unlinked_member_is_reported_not_pushed(db, client, linked_department, make_member, central_on):
+def test_unlinked_member_is_reported_not_pushed(db, client, linked_department, make_member, central_on, admin_login):
     leader = make_member(full_name="Unlinked Leader")  # no external_member_id
     db.commit()
     r = client.post(f"/api/admin/departments/{linked_department.id}/set-hod",

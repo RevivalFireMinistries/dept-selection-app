@@ -2012,6 +2012,54 @@ def _push_department_leadership_to_central(department: Department, db: Session) 
     return status
 
 
+def _notify_membership_change(db: Session, member: Member, dept: Department, action: str) -> None:
+    """Tell the affected member, the department's leader + vice, and all admins
+    that a membership change happened. action: 'added' | 'removed'. Two emails:
+    one to the member ('you have been …'), one to the stakeholders ('<member>
+    has been …'). Best-effort; never blocks the committed change."""
+    try:
+        from notifications.dispatcher import dispatch_event
+        from notifications.events import EventType
+        now = datetime.now()
+        stamp = now.strftime("%Y%m%d%H%M")  # minute granularity dedups retries
+        base = {
+            "department_name": dept.name,
+            "member_name": member.full_name,
+            "action": action,
+            "effective_date": now.strftime("%Y-%m-%d"),
+        }
+        # 1) The affected member.
+        if getattr(member, "email", None):
+            try:
+                dispatch_event(db, EventType.MEMBERSHIP_CHANGED, {
+                    **base, "is_self": True,
+                    "member_id": member.id, "member_email": member.email,
+                    "idem_scope": f"membership:{action}:{dept.id}:{member.id}:self:{stamp}",
+                }, recipients=[{"id": member.id, "email": member.email,
+                                "name": member.full_name, "phone": member.phone}])
+            except Exception as e:
+                print(f"[membership change] member email failed: {e}")
+        # 2) Leader + vice + all admins (never the affected member twice).
+        stakeholders = {}
+        for lead in (dept.hod, dept.vice):
+            if lead and getattr(lead, "email", None) and lead.id != member.id:
+                stakeholders[lead.id] = {"id": lead.id, "email": lead.email,
+                                         "name": lead.full_name, "phone": lead.phone}
+        for aid, aname, aemail in _admin_member_emails(db):
+            if aid != member.id and aid not in stakeholders:
+                stakeholders[aid] = {"id": aid, "email": aemail, "name": aname}
+        if stakeholders:
+            try:
+                dispatch_event(db, EventType.MEMBERSHIP_CHANGED, {
+                    **base, "is_self": False,
+                    "idem_scope": f"membership:{action}:{dept.id}:{member.id}:staff:{stamp}",
+                }, recipients=list(stakeholders.values()))
+            except Exception as e:
+                print(f"[membership change] stakeholder email failed: {e}")
+    except Exception as e:
+        print(f"[membership change] notify failed: {e}")
+
+
 def _home_church_payload(hc: HomeChurch, db: Session, *, assembly_id: str) -> dict:
     """Map a local HomeChurch into the central schema. The local model
     splits suburb/address/meeting_day/meeting_time/whatsapp_link, none of
@@ -5231,6 +5279,7 @@ def set_department_hod(
     db: Session = Depends(get_db)
 ):
     """Assign a member as Head of Department"""
+    _require_committee_or_admin(request, db)
     department = db.query(Department).filter(Department.id == department_id).first()
     if not department:
         raise HTTPException(status_code=404, detail="Department not found")
@@ -5348,6 +5397,7 @@ def remove_department_hod(
     db: Session = Depends(get_db)
 ):
     """Remove the HOD assignment from a department"""
+    _require_committee_or_admin(request, db)
     department = db.query(Department).filter(Department.id == department_id).first()
     if not department:
         raise HTTPException(status_code=404, detail="Department not found")
@@ -5423,6 +5473,7 @@ def add_department_member(department_id: int, request: Request, data: dict = Bod
 
     Accepts a local `member_id`, or an `external_member_id` from the central
     directory (a local member is created/linked on the fly if needed)."""
+    _require_committee_or_admin(request, db)
     dept = db.query(Department).filter(Department.id == department_id).first()
     if not dept:
         raise HTTPException(status_code=404, detail="Department not found")
@@ -5451,17 +5502,20 @@ def add_department_member(department_id: int, request: Request, data: dict = Bod
         MemberDepartment.member_id == member_id,
         MemberDepartment.department_id == department_id,
     ).first()
+    changed = False
     if md:
         # Already linked — just make sure it's active.
         if md.status != "approved":
             md.status = "approved"
             md.source = "admin"
             md.status_changed_at = datetime.now()
+            changed = True
     else:
         db.add(MemberDepartment(
             member_id=member_id, department_id=department_id,
             source="admin", status="approved", status_changed_at=datetime.now(),
         ))
+        changed = True
     db.commit()
 
     # Keep the central record in step (best-effort) — admin-added == approved.
@@ -5471,6 +5525,11 @@ def add_department_member(department_id: int, request: Request, data: dict = Bod
         log_msg += f" (central: {'synced' if api_sync['ok'] else 'failed'})"
     _log_admin_action(request, db, "add_department_member", "department", department_id, log_msg)
     db.commit()
+
+    # Notify the member, the dept's leader + vice, and admins — only on a real
+    # change (so retrying an add that's already active doesn't re-notify).
+    if changed:
+        _notify_membership_change(db, member, dept, "added")
     return {"success": True, "member": {"id": member.id, "full_name": member.full_name,
                                         "phone": member.phone, "email": member.email}}
 
@@ -5478,19 +5537,25 @@ def add_department_member(department_id: int, request: Request, data: dict = Bod
 @router.delete("/admin/departments/{department_id}/members/{member_id}")
 def remove_department_member(department_id: int, member_id: int, request: Request, db: Session = Depends(get_db)):
     """Remove a member from a department."""
+    _require_committee_or_admin(request, db)
     md = db.query(MemberDepartment).filter(
         MemberDepartment.member_id == member_id,
         MemberDepartment.department_id == department_id,
     ).first()
     member = db.query(Member).filter(Member.id == member_id).first()
     dept = db.query(Department).filter(Department.id == department_id).first()
+    removed = False
     if md:
         db.delete(md)
         db.commit()
         _sync_member_departments_to_central(member_id, db)
+        removed = True
     _log_admin_action(request, db, "remove_department_member", "department", department_id,
                       f"Removed {member.full_name if member else member_id} from '{dept.name if dept else department_id}'")
     db.commit()
+    # Notify only when a membership actually existed (so a retry is a no-op).
+    if removed and member and dept:
+        _notify_membership_change(db, member, dept, "removed")
     return {"success": True}
 
 

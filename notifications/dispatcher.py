@@ -288,6 +288,29 @@ def _get_default_template(event_type: EventType, data: Dict[str, Any]) -> str:
             button_url=portal_link
         ),
 
+        EventType.MEMBERSHIP_CHANGED: base_template(
+            title="Department Membership Update",
+            accent_color="#4f46e5",
+            content=f'''
+                {heading("Department Membership Update")}
+                {greeting(data.get('recipient_name') or 'Hello')}
+                {paragraph(
+                    (f"You have been <strong>{'added to' if data.get('action') == 'added' else 'removed from'}</strong> "
+                     f"the <strong>{data.get('department_name', 'a department')}</strong> department."
+                     if data.get('is_self') else
+                     f"<strong>{data.get('member_name', 'A member')}</strong> has been "
+                     f"<strong>{'added to' if data.get('action') == 'added' else 'removed from'}</strong> "
+                     f"the <strong>{data.get('department_name', 'a department')}</strong> department.")
+                )}
+                {details_table([
+                    ("Member", data.get('member_name')),
+                    ("Department", data.get('department_name')),
+                    ("Change", "Added" if data.get('action') == 'added' else "Removed"),
+                    ("Effective", data.get('effective_date')),
+                ])}
+            '''
+        ),
+
         EventType.RESULTS_PUBLISHED: base_template(
             title="Results Published",
             accent_color="#4f46e5",
