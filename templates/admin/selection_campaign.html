@@ -397,6 +397,8 @@ function categoryOptions(selectedId) {
 function deptRow(d) {
   const hodName = d.hod ? d.hod.fullName : '— none —';
   const pendingId = d.pendingHod ? d.pendingHod.id : '';
+  const viceName = d.vice ? d.vice.fullName : '— none —';
+  const pendingViceId = d.pendingVice ? d.pendingVice.id : '';
   return `
     <div class="py-3">
       <div class="flex items-center justify-between gap-2">
@@ -426,6 +428,15 @@ function deptRow(d) {
         <select onchange="setPendingHod(${d.id}, this.value)" class="border border-gray-200 rounded px-2 py-1 text-xs max-w-[12rem]">
           <option value="">— keep current —</option>
           ${memberOptions(pendingId)}
+        </select>
+      </div>
+      <div class="mt-1 flex items-center flex-wrap gap-x-2 gap-y-1 text-xs">
+        <span class="text-indigo-400 uppercase tracking-wide">Vice</span>
+        <span class="text-gray-800 font-medium">${escapeHtml(viceName)}</span>
+        <span class="text-gray-300">→ incoming:</span>
+        <select onchange="setPendingVice(${d.id}, this.value)" class="border border-indigo-200 rounded px-2 py-1 text-xs max-w-[12rem]">
+          <option value="">— keep current —</option>
+          ${memberOptions(pendingViceId)}
         </select>
       </div>
       <div class="mt-2">
@@ -556,13 +567,29 @@ async function setPublic(id, makePublic) {
 
 async function setPendingHod(deptId, memberIdStr) {
   const memberId = parseInt(memberIdStr, 10);
+  let res;
   if (memberId) {
-    await fetch(`/api/admin/departments/${deptId}/set-pending-hod`, {
+    res = await fetch(`/api/admin/departments/${deptId}/set-pending-hod`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ member_id: memberId })
     });
   } else {
-    await fetch(`/api/admin/departments/${deptId}/pending-hod`, { method: 'DELETE' });
+    res = await fetch(`/api/admin/departments/${deptId}/pending-hod`, { method: 'DELETE' });
   }
+  if (res && !res.ok) { const e = await res.json().catch(()=>({})); alert(e.detail || 'Could not set incoming leader'); }
+  await loadDeptAdmin();
+}
+
+async function setPendingVice(deptId, memberIdStr) {
+  const memberId = parseInt(memberIdStr, 10);
+  let res;
+  if (memberId) {
+    res = await fetch(`/api/admin/departments/${deptId}/set-pending-vice`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ member_id: memberId })
+    });
+  } else {
+    res = await fetch(`/api/admin/departments/${deptId}/pending-vice`, { method: 'DELETE' });
+  }
+  if (res && !res.ok) { const e = await res.json().catch(()=>({})); alert(e.detail || 'Could not set incoming vice'); }
   await loadDeptAdmin();
 }
 

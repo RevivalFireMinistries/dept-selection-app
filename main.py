@@ -111,6 +111,54 @@ def run_migrations():
             conn.rollback()
             print(f"Migration note (departments use_default_note column): {e}")
 
+        # Vice-leader fields on departments (mirror the HOD fields) + the
+        # year-stamped leadership history table, with a one-time backfill of the
+        # current HOD as the current year's leadership so history exists before
+        # the first publish of the next cycle.
+        try:
+            conn.rollback()
+            conn.execute(text("""
+                ALTER TABLE departments
+                ADD COLUMN IF NOT EXISTS vice_member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+                ADD COLUMN IF NOT EXISTS pending_vice_member_id INTEGER REFERENCES members(id) ON DELETE SET NULL
+            """))
+            conn.commit()
+            print("Migration: Added vice_member_id, pending_vice_member_id columns to departments")
+        except Exception as e:
+            conn.rollback()
+            print(f"Migration note (departments vice columns): {e}")
+
+        try:
+            conn.rollback()
+            conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS department_leadership (
+                    id SERIAL PRIMARY KEY,
+                    year INTEGER NOT NULL,
+                    department_id INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+                    leader_member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+                    vice_member_id INTEGER REFERENCES members(id) ON DELETE SET NULL,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT now(),
+                    CONSTRAINT unique_department_leadership_year UNIQUE (department_id, year)
+                )
+            """))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_department_leadership_year ON department_leadership(year)"))
+            # One-time backfill: snapshot the current HOD as the current live
+            # year's leadership, only while the table is empty (idempotent).
+            conn.execute(text("""
+                INSERT INTO department_leadership (year, department_id, leader_member_id)
+                SELECT COALESCE(NULLIF((SELECT value FROM settings WHERE key='selectionYear'), '')::int, 2026),
+                       d.id, d.hod_member_id
+                FROM departments d
+                WHERE d.hod_member_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM department_leadership)
+                ON CONFLICT (department_id, year) DO NOTHING
+            """))
+            conn.commit()
+            print("Migration: Ensured department_leadership table (+ one-time HOD history backfill)")
+        except Exception as e:
+            conn.rollback()
+            print(f"Migration note (department_leadership table): {e}")
+
         # Check if meetings table exists (created by create_all, log for visibility)
         result = conn.execute(text("""
             SELECT table_name FROM information_schema.tables

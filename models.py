@@ -27,6 +27,14 @@ class Department(Base):
     # visibility of their team mid-campaign — it's swapped into hod_member_id
     # at publish, then cleared.
     pending_hod_member_id = Column(Integer, ForeignKey("members.id", ondelete="SET NULL"), nullable=True)
+    # Vice-leader: same operational rights as the HOD (view team, campaign
+    # preview, meetings) but kept a distinct role everywhere. Mirrors the HOD
+    # fields: vice_member_id is live, pending_vice_member_id is the incoming vice
+    # staged during a campaign and swapped in at publish. rfm-database is the
+    # source of truth for both leader and vice (departments.leader_id/vice_id);
+    # these are the local read-cache the ~40 HOD consumers already read.
+    vice_member_id = Column(Integer, ForeignKey("members.id", ondelete="SET NULL"), nullable=True)
+    pending_vice_member_id = Column(Integer, ForeignKey("members.id", ondelete="SET NULL"), nullable=True)
     # Soft "drop" flag. A dropped department disappears from every picker and
     # from new assignments, but the row (and all year-scoped service history in
     # department_selections) survives — a hard delete would cascade and erase it.
@@ -57,6 +65,8 @@ class Department(Base):
     category = relationship("Category", back_populates="departments")
     hod = relationship("Member", foreign_keys=[hod_member_id])
     pending_hod = relationship("Member", foreign_keys=[pending_hod_member_id])
+    vice = relationship("Member", foreign_keys=[vice_member_id])
+    pending_vice = relationship("Member", foreign_keys=[pending_vice_member_id])
     member_departments = relationship("MemberDepartment", back_populates="department", cascade="all, delete-orphan")
     meetings = relationship("Meeting", back_populates="department", cascade="all, delete-orphan")
 
@@ -192,6 +202,32 @@ class DepartmentSelection(Base):
 
     __table_args__ = (
         UniqueConstraint("member_id", "department_id", "year", name="unique_member_department_year"),
+    )
+
+
+class DepartmentLeadership(Base):
+    """Year-stamped leadership HISTORY: who led (and vice-led) each department in
+    a given year. The live leader/vice stay on Department (mirroring central
+    rfm-database, the source of truth); this table is the per-year snapshot,
+    written at publish — exactly how department_selections is history to the
+    live member_departments. Lets 2026's leadership stay viewable after 2027
+    publishes. members are SET NULL so a deleted member doesn't erase the record
+    of the year."""
+    __tablename__ = "department_leadership"
+
+    id = Column(Integer, primary_key=True, index=True)
+    year = Column(Integer, nullable=False, index=True)
+    department_id = Column(Integer, ForeignKey("departments.id", ondelete="CASCADE"), nullable=False)
+    leader_member_id = Column(Integer, ForeignKey("members.id", ondelete="SET NULL"), nullable=True)
+    vice_member_id = Column(Integer, ForeignKey("members.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    department = relationship("Department")
+    leader = relationship("Member", foreign_keys=[leader_member_id])
+    vice = relationship("Member", foreign_keys=[vice_member_id])
+
+    __table_args__ = (
+        UniqueConstraint("department_id", "year", name="unique_department_leadership_year"),
     )
 
 

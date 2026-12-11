@@ -1729,6 +1729,8 @@ def get_departments(include_inactive: bool = Query(False), public_only: bool = Q
     categories = db.query(Category).options(
         joinedload(Category.departments).joinedload(Department.hod),
         joinedload(Category.departments).joinedload(Department.pending_hod),
+        joinedload(Category.departments).joinedload(Department.vice),
+        joinedload(Category.departments).joinedload(Department.pending_vice),
     ).order_by(Category.name).all()
 
     def _keep(d):
@@ -1739,7 +1741,8 @@ def get_departments(include_inactive: bool = Query(False), public_only: bool = Q
         return True
 
     uncat_q = db.query(Department).options(
-        joinedload(Department.hod), joinedload(Department.pending_hod)
+        joinedload(Department.hod), joinedload(Department.pending_hod),
+        joinedload(Department.vice), joinedload(Department.pending_vice),
     ).filter(Department.category_id == None)
     if not include_inactive:
         uncat_q = uncat_q.filter(Department.is_active == True)  # noqa: E712
@@ -1769,6 +1772,8 @@ def get_departments(include_inactive: bool = Query(False), public_only: bool = Q
             "useDefaultNote": bool(getattr(d, "use_default_note", False)),
             "hod": _person(d.hod),
             "pendingHod": _person(d.pending_hod),
+            "vice": _person(d.vice),
+            "pendingVice": _person(d.pending_vice),
         }
 
     def _depts_for(cat):
@@ -2235,6 +2240,8 @@ def set_department_pending_hod(department_id: int, data: dict = Body(...),
     member = db.query(Member).filter(Member.id == data.get("member_id")).first()
     if not member:
         raise HTTPException(status_code=404, detail="Member not found")
+    if dept.pending_vice_member_id and dept.pending_vice_member_id == member.id:
+        raise HTTPException(status_code=400, detail="This member is already the incoming vice — pick a different person for leader.")
     changed = dept.pending_hod_member_id != member.id
     dept.pending_hod_member_id = member.id
     db.commit()
@@ -2274,6 +2281,62 @@ def clear_department_pending_hod(department_id: int, request: Request = None, db
     db.commit()
     _log_admin_action(request, db, "clear_pending_hod", "department", dept.id,
                       f"Cleared incoming HOD for '{dept.name}'")
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/admin/departments/{department_id}/set-pending-vice")
+def set_department_pending_vice(department_id: int, data: dict = Body(...),
+                                request: Request = None, db: Session = Depends(get_db)):
+    """Stage the INCOMING vice-leader for the running campaign. Mirrors the HOD
+    staging: does not touch the current vice, applied at publish. The vice has
+    the same operational rights as the leader but is a distinct role."""
+    _require_committee_or_admin(request, db)
+    dept = db.query(Department).filter(Department.id == department_id).first()
+    if not dept:
+        raise HTTPException(status_code=404, detail="Department not found")
+    member = db.query(Member).filter(Member.id == data.get("member_id")).first()
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if dept.pending_hod_member_id and dept.pending_hod_member_id == member.id:
+        raise HTTPException(status_code=400, detail="This member is already the incoming leader — pick a different person for vice.")
+    changed = dept.pending_vice_member_id != member.id
+    dept.pending_vice_member_id = member.id
+    db.commit()
+    _log_admin_action(request, db, "set_pending_vice", "department", dept.id,
+                      f"Staged {member.full_name} as incoming vice-leader of '{dept.name}'")
+    db.commit()
+    if changed:
+        try:
+            from notifications.dispatcher import dispatch_event
+            from notifications.events import EventType
+            camp = _campaign_state(db)
+            dispatch_event(db, EventType.HOD_ASSIGNED, {
+                "member_id": member.id,
+                "member_name": member.full_name,
+                "member_email": member.email,
+                "department_name": dept.name,
+                "role": "vice",
+                "incoming": True,
+                "year": camp.get("year"),
+                "idem_scope": f"pending-vice:{dept.id}:{member.id}",
+            })
+        except Exception as e:
+            print(f"Failed to dispatch HOD_ASSIGNED (pending vice): {e}")
+    return {"success": True, "department": dept.name, "pending_vice_name": member.full_name}
+
+
+@router.delete("/admin/departments/{department_id}/pending-vice")
+def clear_department_pending_vice(department_id: int, request: Request = None, db: Session = Depends(get_db)):
+    """Clear a staged incoming vice-leader (the current vice stays on at publish)."""
+    _require_committee_or_admin(request, db)
+    dept = db.query(Department).filter(Department.id == department_id).first()
+    if not dept:
+        raise HTTPException(status_code=404, detail="Department not found")
+    dept.pending_vice_member_id = None
+    db.commit()
+    _log_admin_action(request, db, "clear_pending_vice", "department", dept.id,
+                      f"Cleared incoming vice-leader for '{dept.name}'")
     db.commit()
     return {"success": True}
 
