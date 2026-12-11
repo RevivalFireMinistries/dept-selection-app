@@ -11,7 +11,7 @@ import uuid
 import json
 
 from database import get_db
-from models import Category, Department, Member, MemberDepartment, DepartmentSelection, Settings, Appeal, Meeting, MeetingRSVP, NotificationConfig, NotificationLog, PosterRequest, ServiceProgram, ProgramTemplate, ServiceSchedule, AdminAuditLog, HomeChurch, HomeChurchProgramType, HomeChurchRoster, HomeChurchAttendance, Survey, SurveyQuestion, SurveyResponse, SurveyAnswer, MemberChangeRequest, Announcement
+from models import Category, Department, Member, MemberDepartment, DepartmentSelection, DepartmentLeadership, Settings, Appeal, Meeting, MeetingRSVP, NotificationConfig, NotificationLog, PosterRequest, ServiceProgram, ProgramTemplate, ServiceSchedule, AdminAuditLog, HomeChurch, HomeChurchProgramType, HomeChurchRoster, HomeChurchAttendance, Survey, SurveyQuestion, SurveyResponse, SurveyAnswer, MemberChangeRequest, Announcement
 from schemas import (
     CategoryCreate, CategoryUpdate, CategoryResponse,
     DepartmentCreate, DepartmentUpdate, DepartmentResponse, DepartmentInCategory,
@@ -3843,6 +3843,27 @@ def _upsert_selection(db: Session, year: int, member_id: int, department_id: int
     return row
 
 
+def _upsert_department_leadership(db: Session, year: int, department_id: int,
+                                  leader_member_id, vice_member_id):
+    """Find-or-create a (department, year) leadership history row and set its
+    leader + vice. Used at publish to snapshot each year's leadership so past
+    years stay viewable."""
+    row = db.query(DepartmentLeadership).filter(
+        DepartmentLeadership.department_id == department_id,
+        DepartmentLeadership.year == year,
+    ).first()
+    if row:
+        row.leader_member_id = leader_member_id
+        row.vice_member_id = vice_member_id
+        return row
+    row = DepartmentLeadership(year=year, department_id=department_id,
+                               leader_member_id=leader_member_id,
+                               vice_member_id=vice_member_id)
+    db.add(row)
+    db.flush()
+    return row
+
+
 # ---- Member-facing ----
 
 @router.get("/portal/selection")
@@ -4596,6 +4617,12 @@ def admin_selection_publish(request: Request = None, db: Session = Depends(get_d
         for md in live_rows:
             _upsert_selection(db, outgoing_year, md.member_id, md.department_id,
                               source=md.source or "member", status="approved", admin_note=md.admin_note)
+        # Snapshot the OUTGOING year's leadership (leader + vice per department)
+        # into history before the new year's staged leaders are applied below.
+        for dept in db.query(Department).all():
+            if dept.hod_member_id or dept.vice_member_id:
+                _upsert_department_leadership(db, outgoing_year, dept.id,
+                                              dept.hod_member_id, dept.vice_member_id)
         db.flush()
 
     # 2. Who had a live assignment before (so we can re-sync cleared members too).
@@ -4611,14 +4638,36 @@ def admin_selection_publish(request: Request = None, db: Session = Depends(get_d
                                 admin_note=s.admin_note, status_changed_at=now))
         new_member_ids.add(s.member_id)
 
-    # 4. Apply any staged (incoming) HODs now the new year is going live, then
-    #    clear the staging field. Until this point the current HOD stayed on so
-    #    their team visibility was undisturbed through the campaign.
+    # 4. Apply any staged (incoming) leaders AND vices now the new year is going
+    #    live, then clear the staging fields. Until this point the current
+    #    leader/vice stayed on so their team visibility was undisturbed. Collect
+    #    which departments changed (for central sync) and every appointed person
+    #    (for congratulatory emails).
     hod_changes = 0
-    for dept in db.query(Department).filter(Department.pending_hod_member_id.isnot(None)).all():
-        dept.hod_member_id = dept.pending_hod_member_id
+    leadership_changed_depts = []
+    for dept in db.query(Department).filter(
+        or_(Department.pending_hod_member_id.isnot(None),
+            Department.pending_vice_member_id.isnot(None))
+    ).all():
+        changed = False
+        if dept.pending_hod_member_id is not None and dept.hod_member_id != dept.pending_hod_member_id:
+            dept.hod_member_id = dept.pending_hod_member_id
+            changed = True
+        if dept.pending_vice_member_id is not None and dept.vice_member_id != dept.pending_vice_member_id:
+            dept.vice_member_id = dept.pending_vice_member_id
+            changed = True
         dept.pending_hod_member_id = None
-        hod_changes += 1
+        dept.pending_vice_member_id = None
+        if changed:
+            hod_changes += 1
+            leadership_changed_depts.append(dept.id)
+
+    # Record the NEW (published) year's leadership into history too, so the
+    # current year's leaders/vices are queryable alongside past years.
+    for dept in db.query(Department).all():
+        if dept.hod_member_id or dept.vice_member_id:
+            _upsert_department_leadership(db, campaign_year, dept.id,
+                                          dept.hod_member_id, dept.vice_member_id)
 
     # 5. Advance the live year, close the campaign, stamp publishedAt.
     _set_setting_value(db, "selectionYear", str(campaign_year))
@@ -4642,6 +4691,7 @@ def admin_selection_publish(request: Request = None, db: Session = Depends(get_d
     notified = 0
     try:
         from notifications.dispatcher import dispatch_event
+        from notifications.events import EventType
         outcome_rows = db.query(DepartmentSelection).options(
             joinedload(DepartmentSelection.member),
             joinedload(DepartmentSelection.department),
@@ -4667,14 +4717,14 @@ def admin_selection_publish(request: Request = None, db: Session = Depends(get_d
                 dispatch_event(db, EventType.SELECTION_FINALIZED, {
                     "year": str(campaign_year),
                     "member_id": member.id,
-                    "member_name": member.name,
+                    "member_name": member.full_name,
                     "member_email": member.email,
                     "member_phone": member.phone,
                     "approved_departments": sorted(entry["approved"]),
                     "rejected_items": sorted(entry["rejected"], key=lambda it: it["name"]),
                 }, recipients=[{
                     "id": member.id, "email": member.email,
-                    "name": member.name, "phone": member.phone,
+                    "name": member.full_name, "phone": member.phone,
                 }])
                 notified += 1
             except Exception as e:
@@ -4682,16 +4732,59 @@ def admin_selection_publish(request: Request = None, db: Session = Depends(get_d
     except Exception as e:
         print(f"[selection publish] outcome notification step failed: {e}")
 
+    # 8. Push the new leadership to central for departments whose leader/vice
+    #    changed at publish — best-effort (rfm-database owns leadership).
+    leadership_synced = 0
+    for dept_id in leadership_changed_depts:
+        try:
+            dept = db.query(Department).filter(Department.id == dept_id).first()
+            if dept:
+                _push_department_leadership_to_central(dept, db)
+                leadership_synced += 1
+        except Exception as e:
+            print(f"[selection publish] leadership central sync failed for dept {dept_id}: {e}")
+
+    # 9. Congratulate every leader and vice on their appointment — role-specific
+    #    wording, idempotency-keyed so re-publishing the same year can't re-send.
+    congratulated = 0
+    try:
+        from notifications.dispatcher import dispatch_event
+        from notifications.events import EventType
+        for dept in db.query(Department).options(
+            joinedload(Department.hod), joinedload(Department.vice)
+        ).all():
+            for role, mem in (("leader", dept.hod), ("vice", dept.vice)):
+                if not mem or not getattr(mem, "email", None):
+                    continue
+                try:
+                    dispatch_event(db, EventType.LEADER_APPOINTED, {
+                        "member_id": mem.id,
+                        "member_name": mem.full_name,
+                        "member_email": mem.email,
+                        "member_phone": mem.phone,
+                        "department_name": dept.name,
+                        "role": role,
+                        "year": campaign_year,
+                        "idem_scope": f"leader-appointed:{campaign_year}:{dept.id}:{mem.id}:{role}",
+                    }, recipients=[{"id": mem.id, "email": mem.email,
+                                    "name": mem.full_name, "phone": mem.phone}])
+                    congratulated += 1
+                except Exception as e:
+                    print(f"[selection publish] congrats email failed dept {dept.id} {role}: {e}")
+    except Exception as e:
+        print(f"[selection publish] congrats step failed: {e}")
+
     _log_admin_action(request, db, "selection_publish", "settings", None,
                       f"Published {campaign_year}: {len(approved)} assignments across {len(new_member_ids)} members; "
-                      f"snapshotted {outgoing_year}; {len(affected)} central syncs; {hod_changes} HOD changes; "
-                      f"{notified} outcome emails")
+                      f"snapshotted {outgoing_year}; {len(affected)} central syncs; {hod_changes} leadership changes; "
+                      f"{notified} outcome emails; {congratulated} congrats emails")
     db.commit()
     return {
         "success": True, "year": campaign_year,
         "assignments": len(approved), "members_in": len(new_member_ids),
         "members_cleared": len(prior_member_ids - new_member_ids),
         "central_synced": synced, "hod_changes": hod_changes, "members_notified": notified,
+        "leadership_synced": leadership_synced, "congratulated": congratulated,
     }
 
 

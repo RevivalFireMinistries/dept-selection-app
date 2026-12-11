@@ -258,6 +258,36 @@ def _get_default_template(event_type: EventType, data: Dict[str, Any]) -> str:
             button_url=portal_link
         ),
 
+        EventType.LEADER_APPOINTED: base_template(
+            title="Congratulations on Your Appointment",
+            accent_color="#10b981",
+            content=f'''
+                {heading("Congratulations!")}
+                {greeting(data.get('recipient_name') or data.get('member_name', 'Leader'))}
+                {paragraph(
+                    f"It is our joy to confirm your appointment as the "
+                    f"<strong>{('Vice-Leader' if data.get('role') == 'vice' else 'Leader')} of "
+                    f"{data.get('department_name', 'your department')}</strong> for "
+                    f"<strong>{data.get('year', 'the new year')}</strong>."
+                )}
+                {paragraph(
+                    "This is both an honour and a responsibility: your department's "
+                    "members will look to you for direction, encouragement and care. "
+                    + ("As vice-leader you share the leader's full responsibility and access. "
+                       if data.get('role') == 'vice' else "")
+                    + "Please prayerfully prepare to serve them well."
+                )}
+                {details_table([
+                    ("Department", data.get('department_name')),
+                    ("Role", "Vice-Leader" if data.get('role') == 'vice' else "Leader"),
+                    ("Serving year", data.get('year')),
+                ])}
+                {paragraph("You can see and manage your department's team in your leadership tools.")}
+            ''',
+            button_text="Open my leadership tools" if portal_link else None,
+            button_url=portal_link
+        ),
+
         EventType.RESULTS_PUBLISHED: base_template(
             title="Results Published",
             accent_color="#4f46e5",
