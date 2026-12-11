@@ -1964,6 +1964,54 @@ def _push_department_to_central(department: Department, request: Request, db: Se
         return status
 
 
+def _push_department_leadership_to_central(department: Department, db: Session) -> dict:
+    """Best-effort propagation of a department's leader + vice to the central API
+    (rfm-database is the source of truth for both). Resolves each local member to
+    their external_member_id. A role that is cleared (None) is pushed as null; a
+    role held by a member who isn't linked to central yet is reported in
+    `unlinked` and left untouched (so we never clobber central with a wrong/null
+    value). Failures never block the local commit.
+
+    Returns a status dict for the caller's response, so admins can see when a
+    leader/vice still needs to be linked to central."""
+    status = {"attempted": False, "ok": False, "unlinked": [], "error": None}
+    if not _rfm.is_enabled(db) or not _rfm.is_configured(db):
+        return status
+    if not department.external_department_id:
+        return status  # department not linked centrally yet — nothing to push to
+
+    payload = {}
+    for field, member_id, role in (
+        ("leader_id", department.hod_member_id, "leader"),
+        ("vice_id", department.vice_member_id, "vice"),
+    ):
+        if member_id is None:
+            payload[field] = None  # cleared
+            continue
+        m = db.query(Member).filter(Member.id == member_id).first()
+        if m and m.external_member_id:
+            payload[field] = str(m.external_member_id)
+        else:
+            # Can't represent this person centrally yet — don't push the field.
+            status["unlinked"].append({
+                "member_id": member_id,
+                "name": m.full_name if m else None,
+                "role": role,
+            })
+
+    if not payload:
+        return status
+    status["attempted"] = True
+    try:
+        r = _rfm.update_department(department.external_department_id, payload, db=db)
+        status["ok"] = r.ok
+        if not r.ok:
+            status["error"] = r.error
+    except Exception as exc:
+        status["error"] = f"unexpected: {exc}"
+    return status
+
+
 def _home_church_payload(hc: HomeChurch, db: Session, *, assembly_id: str) -> dict:
     """Map a local HomeChurch into the central schema. The local model
     splits suburb/address/meeting_day/meeting_time/whatsapp_link, none of
@@ -5098,9 +5146,14 @@ def set_department_hod(
     if not member:
         raise HTTPException(status_code=404, detail="Member not found")
 
+    if department.vice_member_id and department.vice_member_id == member.id:
+        raise HTTPException(status_code=400, detail="This member is already the vice-leader — pick a different person for leader.")
     changed = department.hod_member_id != member.id
     department.hod_member_id = member.id
     db.commit()
+
+    # rfm-database is the source of truth for leadership — push the change up.
+    central = _push_department_leadership_to_central(department, db)
 
     _log_admin_action(request, db, "set_hod", "department", department_id, f"Set {member.full_name} as HOD of '{department.name}'")
     db.commit()
@@ -5124,8 +5177,75 @@ def set_department_hod(
         "success": True,
         "message": "HOD assigned",
         "department": department.name,
-        "hod_name": member.full_name
+        "hod_name": member.full_name,
+        "central_sync": central,
     }
+
+
+@router.post("/admin/departments/{department_id}/set-vice")
+def set_department_vice(department_id: int, data: SetHODRequest, request: Request,
+                        db: Session = Depends(get_db)):
+    """Assign a member as the department's Vice-Leader (same rights as the leader,
+    distinct role). rfm-database is the source of truth, so the change is pushed
+    up to central."""
+    _require_committee_or_admin(request, db)
+    department = db.query(Department).filter(Department.id == department_id).first()
+    if not department:
+        raise HTTPException(status_code=404, detail="Department not found")
+    member = db.query(Member).filter(Member.id == data.member_id).first()
+    if not member:
+        raise HTTPException(status_code=404, detail="Member not found")
+    if department.hod_member_id and department.hod_member_id == member.id:
+        raise HTTPException(status_code=400, detail="This member is already the leader — pick a different person for vice.")
+    changed = department.vice_member_id != member.id
+    department.vice_member_id = member.id
+    db.commit()
+
+    central = _push_department_leadership_to_central(department, db)
+
+    _log_admin_action(request, db, "set_vice", "department", department_id,
+                      f"Set {member.full_name} as vice-leader of '{department.name}'")
+    db.commit()
+
+    if changed:
+        try:
+            from notifications.dispatcher import dispatch_event
+            from notifications.events import EventType
+            dispatch_event(db, EventType.HOD_ASSIGNED, {
+                "member_id": member.id,
+                "member_name": member.full_name,
+                "member_email": member.email,
+                "department_name": department.name,
+                "role": "vice",
+                "incoming": False,
+                "idem_scope": f"vice:{department.id}:{member.id}",
+            })
+        except Exception as e:
+            print(f"Failed to dispatch HOD_ASSIGNED (vice): {e}")
+
+    return {
+        "success": True,
+        "message": "Vice-leader assigned",
+        "department": department.name,
+        "vice_name": member.full_name,
+        "central_sync": central,
+    }
+
+
+@router.delete("/admin/departments/{department_id}/remove-vice")
+def remove_department_vice(department_id: int, request: Request, db: Session = Depends(get_db)):
+    """Remove the vice-leader assignment from a department (also cleared centrally)."""
+    _require_committee_or_admin(request, db)
+    department = db.query(Department).filter(Department.id == department_id).first()
+    if not department:
+        raise HTTPException(status_code=404, detail="Department not found")
+    department.vice_member_id = None
+    db.commit()
+    central = _push_department_leadership_to_central(department, db)
+    _log_admin_action(request, db, "remove_vice", "department", department_id,
+                      f"Removed vice-leader from '{department.name}'")
+    db.commit()
+    return {"success": True, "message": "Vice-leader removed", "central_sync": central}
 
 
 @router.delete("/admin/departments/{department_id}/remove-hod")
@@ -5142,10 +5262,11 @@ def remove_department_hod(
     department.hod_member_id = None
     db.commit()
 
+    central = _push_department_leadership_to_central(department, db)
     _log_admin_action(request, db, "remove_hod", "department", department_id, f"Removed HOD from '{department.name}'")
     db.commit()
 
-    return {"success": True, "message": "HOD removed"}
+    return {"success": True, "message": "HOD removed", "central_sync": central}
 
 
 def _ensure_local_member_from_external(external_id: str, db: Session, hint: dict = None) -> Optional[Member]:
@@ -12549,12 +12670,57 @@ def admin_rfm_sync_refresh_linked(request: Request, data: dict = Body(default={}
         else:
             summary["unchanged"] += 1
 
+    # Reconcile department leader + vice DOWN from central (the source of truth
+    # for leadership), so an edit made in church-manager shows in the portal.
+    # One list call, mapped by external ids. A central leader/vice we can't map
+    # to a linked local member is left alone (never cleared on a mapping miss).
+    dept_summary = {"scanned": 0, "updated": 0}
+    try:
+        dres = _rfm.list_departments(include_inactive=True, db=db)
+        if dres.ok:
+            items = dres.data if isinstance(dres.data, list) else (dres.data or {}).get("data") or []
+            central_by_id = {str(d.get("id")): d for d in items if d.get("id")}
+            ext_to_local = {
+                str(mm.external_member_id): mm.id
+                for mm in db.query(Member).filter(Member.external_member_id.isnot(None)).all()
+            }
+
+            def _resolve(central_uuid, current_local_id):
+                # Returns (new_local_id, should_update).
+                if not central_uuid:
+                    return None, (current_local_id is not None)  # cleared centrally
+                mapped = ext_to_local.get(str(central_uuid))
+                if mapped is None:
+                    return current_local_id, False  # can't map → leave as-is
+                return mapped, (mapped != current_local_id)
+
+            for dept in db.query(Department).filter(Department.external_department_id.isnot(None)).all():
+                dept_summary["scanned"] += 1
+                rec = central_by_id.get(str(dept.external_department_id))
+                if not rec:
+                    continue
+                dch = False
+                new_leader, upd = _resolve(rec.get("leader_id"), dept.hod_member_id)
+                if upd:
+                    dept.hod_member_id = new_leader
+                    dch = True
+                new_vice, upd = _resolve(rec.get("vice_id"), dept.vice_member_id)
+                if upd:
+                    dept.vice_member_id = new_vice
+                    dch = True
+                if dch:
+                    dept_summary["updated"] += 1
+    except Exception as e:
+        print(f"[refresh-linked] department leadership reconcile failed: {e}")
+    summary["departments"] = dept_summary
+
     db.commit()
     _log_admin_action(
         request, db, "rfm_sync_refresh_linked", "members", None,
         f"Refreshed {summary['updated']} of {summary['scanned']} linked members from central "
         f"(names {field_counts['full_name']}, emails {field_counts['email']}, "
-        f"phones {field_counts['phone']}, addresses {field_counts['address']})",
+        f"phones {field_counts['phone']}, addresses {field_counts['address']}); "
+        f"dept leadership updated {dept_summary['updated']}/{dept_summary['scanned']}",
     )
     db.commit()
     return {"summary": summary, "field_counts": field_counts, "sample": sample}
