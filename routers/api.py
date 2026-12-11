@@ -4538,9 +4538,13 @@ def _leadership_report_data(db: Session, year: Optional[int] = None) -> dict:
     never diverge."""
     live_year = _current_live_year(db)
     camp = _campaign_state(db)
-    camp_year = camp["year"] if camp.get("open") else None
-    # Default (no explicit year): during an open campaign, cross-check the DRAFT
-    # that publishing will make live; otherwise the current live structure.
+    # A campaign is "in progress" (not yet published) while it's open for
+    # selection OR locked for approval/review — in BOTH phases the cross-check
+    # must show the campaign-year DRAFT, not the outgoing live year. Once
+    # published, neither flag is set, so we fall back to the live structure.
+    in_progress = bool(camp.get("open") or camp.get("review"))
+    camp_year = camp["year"] if in_progress else None
+    # Default (no explicit year): the in-progress campaign draft; else live.
     yr = year or camp_year or live_year
     draft = (camp_year is not None and yr == camp_year)
 

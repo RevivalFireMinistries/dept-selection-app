@@ -127,3 +127,44 @@ def test_default_export_shows_the_campaign_DRAFT_not_the_previous_year(
         if obj:
             db.delete(obj)
         db.commit()
+
+
+def test_draft_export_during_approval_review_phase(
+        db, client, make_member, settings_value, admin_login):
+    """Publishing happens from the approval/review phase, where the campaign is
+    LOCKED (open=false) not 'open'. The cross-check export must still show the
+    campaign draft then — this is the phase shown on the Finalize & publish card."""
+    settings_value("selectionYear", "2040")
+    settings_value("selectionCampaignYear", "2041")
+    settings_value("selectionCampaignOpen", "false")       # locked
+    settings_value("selectionReviewStarted", "true")       # in review/approval
+
+    incoming = make_member(full_name="Review Leader", phone="0820000051")
+    joiner = make_member(full_name="Review Joiner", phone="0820000052")
+    d = Department(name="Review Draft Dept")
+    db.add(d)
+    db.commit()
+    db.refresh(d)
+    d.pending_hod_member_id = incoming.id
+    db.add(DepartmentSelection(year=2041, member_id=joiner.id, department_id=d.id,
+                               status="approved", source="member"))
+    db.commit()
+
+    try:
+        r = client.get("/api/admin/leadership/export.xlsx")   # no year → should be the 2041 draft
+        assert r.status_code == 200, r.text
+        assert "draft" in r.headers["content-disposition"]
+        wb = load_workbook(io.BytesIO(r.content))
+        rows = [[c.value for c in row] for row in wb.active.iter_rows(min_row=2)]
+        dept_rows = [row for row in rows if row[1] == "Review Draft Dept"]
+        assert dept_rows, "the department should appear in the draft export during review"
+        pairs = {(row[2], row[3]) for row in dept_rows}
+        assert ("Leader", "Review Leader") in pairs
+        assert ("Member", "Review Joiner") in pairs
+        assert all(row[0] == 2041 for row in dept_rows)
+    finally:
+        db.query(DepartmentSelection).filter(DepartmentSelection.department_id == d.id).delete()
+        obj = db.query(Department).filter(Department.id == d.id).first()
+        if obj:
+            db.delete(obj)
+        db.commit()
