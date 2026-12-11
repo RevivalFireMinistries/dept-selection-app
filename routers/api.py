@@ -4529,6 +4529,166 @@ def admin_selection_export(request: Request = None, db: Session = Depends(get_db
     )
 
 
+def _leadership_report_data(db: Session, year: Optional[int] = None) -> dict:
+    """Shared source for the leadership PDF + spreadsheet: each active department
+    with its leader, vice and approved members. Defaults to the current live
+    year (Department.hod/vice + live roster); a past year is read from the
+    leadership + selection history snapshots. Both exports use this so they can
+    never diverge."""
+    live_year = _current_live_year(db)
+    yr = year or live_year
+
+    def _person(m):
+        return {"name": m.full_name, "phone": m.phone or ""} if m else None
+
+    rows = []
+    if yr == live_year:
+        depts = db.query(Department).options(
+            joinedload(Department.hod), joinedload(Department.vice),
+            joinedload(Department.member_departments).joinedload(MemberDepartment.member),
+        ).filter(Department.is_active == True).order_by(Department.name).all()  # noqa: E712
+        for d in depts:
+            lead_ids = {m.id for m in (d.hod, d.vice) if m}
+            members = sorted(
+                [_person(md.member) for md in d.member_departments
+                 if (md.status or "") == "approved" and md.member and md.member.id not in lead_ids],
+                key=lambda x: x["name"].lower())
+            rows.append({"department": d.name, "leader": _person(d.hod),
+                         "vice": _person(d.vice), "members": members})
+    else:
+        leadership = {l.department_id: l for l in db.query(DepartmentLeadership).options(
+            joinedload(DepartmentLeadership.leader), joinedload(DepartmentLeadership.vice)
+        ).filter(DepartmentLeadership.year == yr).all()}
+        sels = db.query(DepartmentSelection).options(
+            joinedload(DepartmentSelection.member)
+        ).filter(DepartmentSelection.year == yr, DepartmentSelection.status == "approved").all()
+        by_dept: Dict[int, list] = {}
+        for s in sels:
+            if s.member:
+                by_dept.setdefault(s.department_id, []).append(s.member)
+        depts = db.query(Department).filter(Department.is_active == True).order_by(Department.name).all()  # noqa: E712
+        for d in depts:
+            lead = leadership.get(d.id)
+            leader = lead.leader if lead else None
+            vice = lead.vice if lead else None
+            lead_ids = {m.id for m in (leader, vice) if m}
+            members = sorted(
+                [_person(m) for m in by_dept.get(d.id, []) if m.id not in lead_ids],
+                key=lambda x: x["name"].lower())
+            rows.append({"department": d.name, "leader": _person(leader),
+                         "vice": _person(vice), "members": members})
+    return {"year": yr, "departments": rows}
+
+
+@router.get("/admin/leadership/export.xlsx")
+def admin_leadership_export_xlsx(year: Optional[int] = Query(None),
+                                 request: Request = None, db: Session = Depends(get_db)):
+    """Download the department leadership structure (leader, vice, members) as a
+    filter/sort-friendly spreadsheet: Year | Department | Role | Full Name | Phone."""
+    _require_committee_or_admin(request, db)
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    data = _leadership_report_data(db, year)
+    yr = data["year"]
+    wb = Workbook()
+    ws = wb.active
+    ws.title = f"Leadership {yr}"
+    ws.append(["Year", "Department", "Role", "Full Name", "Phone"])
+    for c in range(1, 6):
+        ws.cell(row=1, column=c).font = Font(bold=True)
+    for d in data["departments"]:
+        if d["leader"]:
+            ws.append([yr, d["department"], "Leader", d["leader"]["name"], d["leader"]["phone"]])
+        if d["vice"]:
+            ws.append([yr, d["department"], "Vice-Leader", d["vice"]["name"], d["vice"]["phone"]])
+        for m in d["members"]:
+            ws.append([yr, d["department"], "Member", m["name"], m["phone"]])
+    for col, width in zip("ABCDE", (8, 28, 14, 28, 16)):
+        ws.column_dimensions[col].width = width
+    output = BytesIO()
+    wb.save(output)
+    output.seek(0)
+    today = datetime.now().strftime("%Y-%m-%d")
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename=leadership-{yr}-{today}.xlsx"},
+    )
+
+
+@router.get("/admin/leadership/export.pdf")
+def admin_leadership_export_pdf(year: Optional[int] = Query(None),
+                                request: Request = None, db: Session = Depends(get_db)):
+    """Download the department leadership structure as a formatted PDF: each
+    department with its Leader and Vice-Leader highlighted (and distinct) and
+    the full member list, with page breaks and page numbers."""
+    _require_committee_or_admin(request, db)
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (Paragraph, SimpleDocTemplate, Spacer, Table,
+                                    TableStyle, KeepTogether)
+
+    data = _leadership_report_data(db, year)
+    yr = data["year"]
+    buf = BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=14 * mm, rightMargin=14 * mm,
+                            topMargin=16 * mm, bottomMargin=16 * mm,
+                            title=f"{yr} Department Leadership")
+    styles = getSampleStyleSheet()
+    h_dept = ParagraphStyle("hdept", parent=styles["Heading2"], spaceBefore=8, spaceAfter=2)
+    story = [
+        Paragraph(f"<b>{yr} Department Leadership</b>", styles["Title"]),
+        Paragraph(f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · "
+                  f"{len(data['departments'])} departments", styles["Normal"]),
+        Spacer(1, 6 * mm),
+    ]
+    for d in data["departments"]:
+        trows = [["Role", "Name", "Phone"]]
+        if d["leader"]:
+            trows.append(["Leader", d["leader"]["name"], d["leader"]["phone"]])
+        if d["vice"]:
+            trows.append(["Vice-Leader", d["vice"]["name"], d["vice"]["phone"]])
+        for m in d["members"]:
+            trows.append(["Member", m["name"], m["phone"]])
+        if len(trows) == 1:
+            trows.append(["—", "No one assigned yet", ""])
+        t = Table(trows, colWidths=[32 * mm, 86 * mm, 40 * mm], repeatRows=1)
+        tstyle = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#d1d5db")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]
+        r = 1
+        if d["leader"]:
+            tstyle += [("BACKGROUND", (0, r), (-1, r), colors.HexColor("#e0e7ff")),
+                       ("FONTNAME", (0, r), (0, r), "Helvetica-Bold")]
+            r += 1
+        if d["vice"]:
+            tstyle += [("BACKGROUND", (0, r), (-1, r), colors.HexColor("#ede9fe")),
+                       ("FONTNAME", (0, r), (0, r), "Helvetica-Bold")]
+        t.setStyle(TableStyle(tstyle))
+        story.append(KeepTogether([Paragraph(d["department"], h_dept), t, Spacer(1, 4 * mm)]))
+
+    def _page(canvas, doc_):
+        canvas.saveState()
+        canvas.setFont("Helvetica", 8)
+        canvas.drawRightString(A4[0] - 14 * mm, 8 * mm, f"Page {doc_.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=_page, onLaterPages=_page)
+    buf.seek(0)
+    today = datetime.now().strftime("%Y-%m-%d")
+    return StreamingResponse(
+        buf, media_type="application/pdf",
+        headers={"Content-Disposition": f"attachment; filename=leadership-{yr}-{today}.pdf"},
+    )
+
+
 @router.put("/admin/selection/reviews/{selection_id}")
 def admin_selection_update_status(selection_id: int, data: dict = Body(...), request: Request = None, db: Session = Depends(get_db)):
     """Approve/reject a draft selection. Never touches the live set or central."""
