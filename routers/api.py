@@ -432,7 +432,7 @@ def public_list_assemblies(db: Session = Depends(get_db)):
             "suburb": (a.get("suburb") or "").strip(),
             "city": (a.get("city") or "").strip(),
         })
-    out.sort(key=lambda x: x["name"].lower())
+    out.sort(key=lambda x: (x["name"] or "").lower())
     return out
 
 
@@ -4229,6 +4229,7 @@ def admin_selection_state(request: Request, db: Session = Depends(get_db)):
         "review": state["review"],
         "live_year": _current_live_year(db),
         "published_at": _get_setting_value(db, "publishedAt", ""),
+        "publish_request": _publish_request_state(db),
     }
 
 
@@ -4552,7 +4553,7 @@ def _leadership_report_data(db: Session, year: Optional[int] = None) -> dict:
             members = sorted(
                 [_person(md.member) for md in d.member_departments
                  if (md.status or "") == "approved" and md.member and md.member.id not in lead_ids],
-                key=lambda x: x["name"].lower())
+                key=lambda x: (x["name"] or "").lower())
             rows.append({"department": d.name, "leader": _person(d.hod),
                          "vice": _person(d.vice), "members": members})
     else:
@@ -4566,7 +4567,12 @@ def _leadership_report_data(db: Session, year: Optional[int] = None) -> dict:
         for s in sels:
             if s.member:
                 by_dept.setdefault(s.department_id, []).append(s.member)
-        depts = db.query(Department).filter(Department.is_active == True).order_by(Department.name).all()  # noqa: E712
+        # Historical view: show every department that HAD leadership or members
+        # that year, even if it has since been dropped (is_active=False), so a
+        # past-year export matches what was snapshotted.
+        dept_ids = set(leadership.keys()) | set(by_dept.keys())
+        depts = (db.query(Department).filter(Department.id.in_(dept_ids))
+                 .order_by(Department.name).all()) if dept_ids else []
         for d in depts:
             lead = leadership.get(d.id)
             leader = lead.leader if lead else None
@@ -4574,7 +4580,7 @@ def _leadership_report_data(db: Session, year: Optional[int] = None) -> dict:
             lead_ids = {m.id for m in (leader, vice) if m}
             members = sorted(
                 [_person(m) for m in by_dept.get(d.id, []) if m.id not in lead_ids],
-                key=lambda x: x["name"].lower())
+                key=lambda x: (x["name"] or "").lower())
             rows.append({"department": d.name, "leader": _person(leader),
                          "vice": _person(vice), "members": members})
     return {"year": yr, "departments": rows}
@@ -4799,12 +4805,116 @@ def admin_selection_publish_preview(request: Request, db: Session = Depends(get_
     }
 
 
-@router.post("/admin/selection/publish")
-def admin_selection_publish(request: Request = None, db: Session = Depends(get_db)):
+# ── Two-person publish: one admin requests, a DIFFERENT admin approves ──
+PUBLISH_REQ_BY_KEY = "publishRequestedBy"
+PUBLISH_REQ_NAME_KEY = "publishRequestedByName"
+PUBLISH_REQ_AT_KEY = "publishRequestedAt"
+PUBLISH_REQ_YEAR_KEY = "publishRequestYear"
+
+
+def _publish_request_state(db: Session):
+    rid = _get_setting_value(db, PUBLISH_REQ_BY_KEY, "")
+    if not rid:
+        return None
+    try:
+        year = int(_get_setting_value(db, PUBLISH_REQ_YEAR_KEY, "") or 0) or None
+    except (ValueError, TypeError):
+        year = None
+    return {
+        "requested_by": rid,
+        "requested_by_name": _get_setting_value(db, PUBLISH_REQ_NAME_KEY, ""),
+        "requested_at": _get_setting_value(db, PUBLISH_REQ_AT_KEY, ""),
+        "year": year,
+    }
+
+
+def _clear_publish_request(db: Session):
+    for k in (PUBLISH_REQ_BY_KEY, PUBLISH_REQ_NAME_KEY, PUBLISH_REQ_AT_KEY, PUBLISH_REQ_YEAR_KEY):
+        _set_setting_value(db, k, "")
+
+
+def _identified_admin(request, db):
+    """The acting admin as a Member — required for the two-person publish rule so
+    we can tell requester and approver apart. Admins log in with their phone, so
+    this is normally set; reject if it isn't."""
+    actor = _require_committee_or_admin(request, db)
+    if actor is None or getattr(actor, "id", None) is None:
+        raise HTTPException(status_code=403,
+                            detail="Publish approval needs an identified admin — please sign in with your phone number.")
+    return actor
+
+
+@router.post("/admin/selection/publish/request")
+def admin_selection_publish_request(request: Request = None, db: Session = Depends(get_db)):
+    """Step 1 of a two-person publish: an admin REQUESTS publication. Validates
+    there's something to publish and records who asked — it does NOT go live. A
+    DIFFERENT admin must approve. Cross-check the preview + the PDF/spreadsheet
+    exports before approving."""
+    actor = _identified_admin(request, db)
+    state = _campaign_state(db)
+    campaign_year = state["year"]
+    if not campaign_year:
+        raise HTTPException(status_code=400, detail="No active campaign year to publish")
+    approved = db.query(DepartmentSelection).filter(
+        DepartmentSelection.year == campaign_year, DepartmentSelection.status == "approved").count()
+    if not approved:
+        raise HTTPException(status_code=400,
+                            detail="No approved selections for this year — approve some before publishing.")
+    _set_setting_value(db, PUBLISH_REQ_BY_KEY, str(actor.id))
+    _set_setting_value(db, PUBLISH_REQ_NAME_KEY, actor.full_name or "")
+    _set_setting_value(db, PUBLISH_REQ_AT_KEY, datetime.now().isoformat())
+    _set_setting_value(db, PUBLISH_REQ_YEAR_KEY, str(campaign_year))
+    db.commit()
+    _log_admin_action(request, db, "selection_publish_request", "settings", None,
+                      f"Requested publish of {campaign_year} ({approved} approved) — awaiting a second admin")
+    db.commit()
+    return {"success": True, "status": "awaiting_approval",
+            "requested_by_name": actor.full_name, "year": campaign_year, "approved": approved}
+
+
+@router.post("/admin/selection/publish/cancel")
+def admin_selection_publish_cancel(request: Request = None, db: Session = Depends(get_db)):
+    """Withdraw a pending publish request."""
+    _require_committee_or_admin(request, db)
+    _clear_publish_request(db)
+    db.commit()
+    _log_admin_action(request, db, "selection_publish_cancel", "settings", None,
+                      "Cancelled pending publish request")
+    db.commit()
+    return {"success": True}
+
+
+@router.post("/admin/selection/publish/approve")
+def admin_selection_publish_approve(request: Request = None, db: Session = Depends(get_db)):
+    """Step 2: a SECOND admin approves and it goes live. The approver must be a
+    different admin than the requester (two-person rule)."""
+    actor = _identified_admin(request, db)
+    req = _publish_request_state(db)
+    if not req:
+        raise HTTPException(status_code=400,
+                            detail="No publish request is pending — an admin must request publish first.")
+    if str(req.get("requested_by")) == str(actor.id):
+        raise HTTPException(status_code=403,
+                            detail="A second admin must approve — the person who requested the publish cannot approve it.")
+    state = _campaign_state(db)
+    if req.get("year") and state["year"] and req["year"] != state["year"]:
+        _clear_publish_request(db)
+        db.commit()
+        raise HTTPException(status_code=409,
+                            detail="The campaign year changed since the request — request was cancelled. Please request publish again.")
+    result = _execute_publish(request, db)
+    _clear_publish_request(db)
+    db.commit()
+    result["approved_by_name"] = actor.full_name
+    result["requested_by_name"] = req.get("requested_by_name", "")
+    return result
+
+
+def _execute_publish(request, db):
     """Finalize & publish the campaign year: snapshot the outgoing year as
     history, then REPLACE the live member_departments with the approved campaign
-    selections (fresh start — non-participants are cleared). Titles and HOD are
-    untouched. Idempotent for the same campaign year."""
+    selections (fresh start — non-participants are cleared). Titles are untouched.
+    Idempotent for the same campaign year. Runs only after request+approve."""
     _require_committee_or_admin(request, db)
     state = _campaign_state(db)
     campaign_year = state["year"]
@@ -4960,7 +5070,7 @@ def admin_selection_publish(request: Request = None, db: Session = Depends(get_d
         from notifications.events import EventType
         for dept in db.query(Department).options(
             joinedload(Department.hod), joinedload(Department.vice)
-        ).all():
+        ).filter(Department.is_active == True).all():  # noqa: E712 — don't congratulate dropped depts
             for role, mem in (("leader", dept.hod), ("vice", dept.vice)):
                 if not mem or not getattr(mem, "email", None):
                     continue
@@ -5454,8 +5564,10 @@ def set_department_hod(
     department.hod_member_id = member.id
     db.commit()
 
-    # rfm-database is the source of truth for leadership — push the change up.
-    central = _push_department_leadership_to_central(department, db)
+    # rfm-database is the source of truth for leadership — push the change up
+    # only when it actually changed (no network round-trip on a no-op re-save).
+    central = (_push_department_leadership_to_central(department, db) if changed
+               else {"attempted": False, "ok": False, "unlinked": [], "error": None})
 
     _log_admin_action(request, db, "set_hod", "department", department_id, f"Set {member.full_name} as HOD of '{department.name}'")
     db.commit()
@@ -5503,7 +5615,8 @@ def set_department_vice(department_id: int, data: SetHODRequest, request: Reques
     department.vice_member_id = member.id
     db.commit()
 
-    central = _push_department_leadership_to_central(department, db)
+    central = (_push_department_leadership_to_central(department, db) if changed
+               else {"attempted": False, "ok": False, "unlinked": [], "error": None})
 
     _log_admin_action(request, db, "set_vice", "department", department_id,
                       f"Set {member.full_name} as vice-leader of '{department.name}'")
@@ -9838,7 +9951,7 @@ def _roster_contact_gaps(db: Session, start, end) -> list:
     out = []
     for v in gaps.values():
         out.append({"name": v["name"], "reason": v["reason"], "slots": v["slots"], "count": len(v["slots"])})
-    out.sort(key=lambda x: (x["reason"], x["name"].lower()))
+    out.sort(key=lambda x: (x["reason"], (x["name"] or "").lower()))
     return out
 
 
@@ -13003,10 +13116,15 @@ def admin_rfm_sync_refresh_linked(request: Request, data: dict = Body(default={}
                 for mm in db.query(Member).filter(Member.external_member_id.isnot(None)).all()
             }
 
-            def _resolve(central_uuid, current_local_id):
-                # Returns (new_local_id, should_update).
+            def _resolve(present, central_uuid, current_local_id):
+                # Returns (new_local_id, should_update). Only an EXPLICIT null in
+                # the response clears a local leader/vice; a field that's simply
+                # absent (e.g. the list serializer omits it) leaves it untouched,
+                # so we never wipe leadership we can't actually see.
+                if not present:
+                    return current_local_id, False
                 if not central_uuid:
-                    return None, (current_local_id is not None)  # cleared centrally
+                    return None, (current_local_id is not None)  # explicitly cleared
                 mapped = ext_to_local.get(str(central_uuid))
                 if mapped is None:
                     return current_local_id, False  # can't map → leave as-is
@@ -13018,11 +13136,11 @@ def admin_rfm_sync_refresh_linked(request: Request, data: dict = Body(default={}
                 if not rec:
                     continue
                 dch = False
-                new_leader, upd = _resolve(rec.get("leader_id"), dept.hod_member_id)
+                new_leader, upd = _resolve("leader_id" in rec, rec.get("leader_id"), dept.hod_member_id)
                 if upd:
                     dept.hod_member_id = new_leader
                     dch = True
-                new_vice, upd = _resolve(rec.get("vice_id"), dept.vice_member_id)
+                new_vice, upd = _resolve("vice_id" in rec, rec.get("vice_id"), dept.vice_member_id)
                 if upd:
                     dept.vice_member_id = new_vice
                     dch = True

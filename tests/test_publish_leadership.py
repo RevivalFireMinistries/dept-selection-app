@@ -13,9 +13,8 @@ from models import (Department, DepartmentSelection, DepartmentLeadership,
                     MemberDepartment)
 
 
-@pytest.fixture
-def admin_login(db, client, make_member, settings_value):
-    admin = make_member(full_name="Admin Person", password="pw")
+def _login_admin(client, db, settings_value, make_member, name):
+    admin = make_member(full_name=name, password="pw")
     admin.leadership_roles = json.dumps(["admin"])
     db.commit()
     settings_value("adminPassword", "admin123")
@@ -23,12 +22,11 @@ def admin_login(db, client, make_member, settings_value):
                     data={"phone": admin.phone, "password": "admin123"},
                     follow_redirects=False)
     assert r.status_code in (302, 303), r.text
-    yield admin
-    client.cookies.clear()
+    return admin
 
 
 def test_publish_applies_vice_snapshots_history_and_congratulates(
-        db, client, make_member, settings_value, admin_login, monkeypatch):
+        db, client, make_member, settings_value, monkeypatch):
     import notifications.dispatcher as dispatcher
     events = []
     monkeypatch.setattr(dispatcher, "dispatch_event",
@@ -53,7 +51,12 @@ def test_publish_applies_vice_snapshots_history_and_congratulates(
     db.commit()
 
     try:
-        r = client.post("/api/admin/selection/publish")
+        # Two-person publish: one admin requests, a DIFFERENT admin approves.
+        _login_admin(client, db, settings_value, make_member, "Requester Admin")
+        req = client.post("/api/admin/selection/publish/request")
+        assert req.status_code == 200, req.text
+        _login_admin(client, db, settings_value, make_member, "Approver Admin")
+        r = client.post("/api/admin/selection/publish/approve")
         assert r.status_code == 200, r.text
         body = r.json()
         assert body["congratulated"] >= 2
@@ -95,3 +98,4 @@ def test_publish_applies_vice_snapshots_history_and_congratulates(
         if obj:
             db.delete(obj)
         db.commit()
+        client.cookies.clear()
