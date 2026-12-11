@@ -1133,9 +1133,11 @@ async def member_programs(request: Request, phone: str = None, db: Session = Dep
 
     allowed_roles = {"service_manager", "elder", "deacon", "admin"}
     is_hod = db.query(Settings).filter(False).first() is None  # placeholder
-    # Check if member is HOD of any department
+    # Check if member leads any department as leader OR vice (equal rights).
     from models import Department
-    hod_depts = db.query(Department).filter(Department.hod_member_id == member.id).all()
+    hod_depts = db.query(Department).filter(
+        (Department.hod_member_id == member.id) | (Department.vice_member_id == member.id)
+    ).all()
     is_hod = len(hod_depts) > 0
 
     if not (set(roles) & allowed_roles) and not is_hod:

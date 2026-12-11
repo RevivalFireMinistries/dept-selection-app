@@ -59,6 +59,40 @@ def _resolve_selection_note(dept, default_template: str, default_severity: str):
     return "", "info"
 
 
+# ── Department leadership: leader OR vice have equal operational rights ──
+# A vice-leader can do everything a leader can within their department, while
+# staying a distinct role (see _dept_role_for). These helpers are used wherever
+# leadership grants access/visibility so both roles are honoured consistently.
+def _leads_dept_filter(member_id):
+    """SQLAlchemy condition: member currently leads a department (leader OR vice)."""
+    return or_(Department.hod_member_id == member_id,
+               Department.vice_member_id == member_id)
+
+
+def _leads_pending_dept_filter(member_id):
+    """SQLAlchemy condition: member is the INCOMING leader OR vice of a department."""
+    return or_(Department.pending_hod_member_id == member_id,
+               Department.pending_vice_member_id == member_id)
+
+
+def _dept_role_for(dept, member_id):
+    """'leader' | 'vice' | None — the member's current role in this department."""
+    if dept.hod_member_id == member_id:
+        return "leader"
+    if dept.vice_member_id == member_id:
+        return "vice"
+    return None
+
+
+def _dept_pending_role_for(dept, member_id):
+    """'leader' | 'vice' | None — the member's INCOMING (staged) role."""
+    if dept.pending_hod_member_id == member_id:
+        return "leader"
+    if dept.pending_vice_member_id == member_id:
+        return "vice"
+    return None
+
+
 def validate_phone(phone: str) -> bool:
     """Validate phone number is exactly 10 digits"""
     digits = re.sub(r'\D', '', phone)
@@ -3479,7 +3513,7 @@ def get_member_leadership_roles(member_id: int, db: Session = Depends(get_db)):
             roles = []
 
     # Check if member is HOD of any department
-    hod_depts = db.query(Department).filter(Department.hod_member_id == member_id).all()
+    hod_depts = db.query(Department).filter(_leads_dept_filter(member_id)).all()
     is_hod = len(hod_depts) > 0
 
     return {
@@ -3532,9 +3566,9 @@ def get_all_leadership_roles(db: Session = Depends(get_db)):
                 roles = []
 
         # Check if member is HOD
-        hod_depts = db.query(Department).filter(Department.hod_member_id == member.id).all()
+        hod_depts = db.query(Department).filter(_leads_dept_filter(member.id)).all()
         if hod_depts:
-            roles = ["hod"] + roles  # HOD comes first
+            roles = ["hod"] + roles  # leader or vice → HOD role, shown first
 
         result.append({
             "id": member.id,
@@ -5038,7 +5072,7 @@ def _get_accessible_departments(db: Session, member: "Member"):
         return db.query(Department).options(
             joinedload(Department.category),
             joinedload(Department.member_departments).joinedload(MemberDepartment.member)
-        ).filter(Department.hod_member_id == member.id).order_by(Department.name).all()
+        ).filter(_leads_dept_filter(member.id)).order_by(Department.name).all()
 
 
 def _can_manage_department(db: Session, member: "Member", department_id: int) -> bool:
@@ -5046,7 +5080,7 @@ def _can_manage_department(db: Session, member: "Member", department_id: int) ->
     if _is_elder(member):
         return True
     department = db.query(Department).filter(Department.id == department_id).first()
-    return department and department.hod_member_id == member.id
+    return department and _dept_role_for(department, member.id) is not None
 
 @router.post("/admin/departments/{department_id}/set-hod")
 def set_department_hod(
@@ -5288,13 +5322,13 @@ def get_hod_departments(phone: str = Query(...), db: Session = Depends(get_db)):
     departments = db.query(Department).options(
         joinedload(Department.category),
         joinedload(Department.member_departments).joinedload(MemberDepartment.member)
-    ).filter(Department.hod_member_id == hod_member.id).order_by(Department.name).all()
+    ).filter(_leads_dept_filter(hod_member.id)).order_by(Department.name).all()
 
-    # Departments this member is staged to lead NEXT (incoming HOD) — preview
-    # only, no live team yet. Excludes any they already lead now.
+    # Departments this member is staged to lead NEXT (incoming leader OR vice) —
+    # preview only, no live team yet. Excludes any they already lead now.
     current_ids = {d.id for d in departments}
     incoming = db.query(Department).options(joinedload(Department.category)).filter(
-        Department.pending_hod_member_id == hod_member.id,
+        _leads_pending_dept_filter(hod_member.id),
         Department.id.notin_(current_ids) if current_ids else True,
     ).order_by(Department.name).all() if camp_year else []
 
@@ -5347,10 +5381,11 @@ def get_hod_departments(phone: str = Query(...), db: Session = Depends(get_db)):
             "pending_count": pending_count,
             "rejected_count": rejected_count,
             "is_incoming": False,
+            "my_role": _dept_role_for(dept, hod_member.id),  # 'leader' | 'vice'
             "campaign": _campaign_block(dept.id),
         })
 
-    # Incoming-HOD departments: campaign draft only (no live team yet).
+    # Incoming (staged) leader/vice departments: campaign draft only (no live team yet).
     for dept in incoming:
         dept_views.append({
             "id": dept.id,
@@ -5360,6 +5395,7 @@ def get_hod_departments(phone: str = Query(...), db: Session = Depends(get_db)):
             "total_members": 0,
             "approved_count": 0, "pending_count": 0, "rejected_count": 0,
             "is_incoming": True,
+            "my_role": _dept_pending_role_for(dept, hod_member.id),  # 'leader' | 'vice'
             "campaign": _campaign_block(dept.id),
         })
 
@@ -6081,7 +6117,7 @@ def get_member_meetings(phone: str = Query(...), db: Session = Depends(get_db)):
     # Also include departments where user is HOD
     hod_dept_ids = set(
         d.id for d in db.query(Department).filter(
-            Department.hod_member_id == member.id
+            _leads_dept_filter(member.id)
         ).all()
     )
 
@@ -6219,7 +6255,7 @@ def submit_rsvp(
 
         # Check if member is HOD for "hod" role
         if "hod" in target_roles:
-            is_hod = db.query(Department).filter(Department.hod_member_id == member.id).first()
+            is_hod = db.query(Department).filter(_leads_dept_filter(member.id)).first()
             if is_hod:
                 is_allowed = True
 
@@ -6258,7 +6294,7 @@ def submit_rsvp(
         # Also check if member is HOD of this department
         is_hod = db.query(Department).filter(
             Department.id == meeting.department_id,
-            Department.hod_member_id == member.id
+            _leads_dept_filter(member.id)
         ).first()
 
         is_allowed = membership is not None or is_hod is not None
@@ -6521,9 +6557,13 @@ def create_admin_meeting(data: MeetingCreate, request: Request = None, db: Sessi
 
             for role in data.target_leadership_roles:
                 if role == "hod":
-                    # Get all HODs
-                    hod_depts = db.query(Department).filter(Department.hod_member_id.isnot(None)).all()
-                    hod_ids = [d.hod_member_id for d in hod_depts]
+                    # Get all department leaders AND vice-leaders.
+                    hod_depts = db.query(Department).filter(
+                        or_(Department.hod_member_id.isnot(None),
+                            Department.vice_member_id.isnot(None))
+                    ).all()
+                    hod_ids = ([d.hod_member_id for d in hod_depts if d.hod_member_id]
+                               + [d.vice_member_id for d in hod_depts if d.vice_member_id])
                     hods = db.query(Member).filter(Member.id.in_(hod_ids)).all()
                     for m in hods:
                         members_set.add(m)
@@ -6569,13 +6609,15 @@ def create_admin_meeting(data: MeetingCreate, request: Request = None, db: Sessi
             dept_name = dept.name if dept else None
             target_dept_ids = [department_id]
 
-        # Include HODs of relevant departments if not already in recipients
+        # Include leaders AND vice-leaders of relevant departments if not already in recipients
         if target_dept_ids:
             hod_depts = db.query(Department).filter(
                 Department.id.in_(target_dept_ids),
-                Department.hod_member_id.isnot(None)
+                or_(Department.hod_member_id.isnot(None),
+                    Department.vice_member_id.isnot(None))
             ).all()
-            hod_ids = [d.hod_member_id for d in hod_depts if d.hod_member_id not in member_ids]
+            hod_ids = [mid for d in hod_depts for mid in (d.hod_member_id, d.vice_member_id)
+                       if mid and mid not in member_ids]
             if hod_ids:
                 hods = db.query(Member).filter(Member.id.in_(hod_ids)).all()
                 for hod in hods:
@@ -6966,7 +7008,7 @@ def get_poster_requests(
 
             # Check if HOD
             dept = db.query(Department).filter(Department.id == dept_id).first()
-            if dept and dept.hod_member_id == member.id:
+            if dept and _dept_role_for(dept, member.id) is not None:
                 is_design_team = True
         except (ValueError, TypeError):
             pass
@@ -7032,7 +7074,7 @@ def acknowledge_poster_request(
                 is_design_team = True
 
             dept = db.query(Department).filter(Department.id == dept_id).first()
-            if dept and dept.hod_member_id == member.id:
+            if dept and _dept_role_for(dept, member.id) is not None:
                 is_design_team = True
         except (ValueError, TypeError):
             pass
@@ -7122,7 +7164,7 @@ def complete_poster_request(
                 is_design_team = True
 
             dept = db.query(Department).filter(Department.id == dept_id).first()
-            if dept and dept.hod_member_id == member.id:
+            if dept and _dept_role_for(dept, member.id) is not None:
                 is_design_team = True
         except (ValueError, TypeError):
             pass
@@ -14305,21 +14347,22 @@ def portal_me(request: Request, db: Session = Depends(get_db)):
     ]
     is_committee = _is_committee_member(db, member)
     hod_departments = [
-        {"id": d.id, "name": d.name, "incoming": False}
-        for d in db.query(Department).filter(Department.hod_member_id == member.id).all()
+        {"id": d.id, "name": d.name, "incoming": False, "role": _dept_role_for(d, member.id)}
+        for d in db.query(Department).filter(_leads_dept_filter(member.id)).all()
     ]
-    # During an open campaign, a staged INCOMING HOD gets their leadership tools
-    # too, so they can start reviewing who's joining their department (pending
+    # During an open campaign, a staged INCOMING leader/vice gets their tools too,
+    # so they can start reviewing who's joining their department (pending
     # included) before publish. Flagged incoming so the UI can label it.
     _camp = _campaign_state(db)
     _camp_year = _camp["year"] if _camp.get("open") else None
     if _camp_year:
         _current_hod_ids = {d["id"] for d in hod_departments}
         for d in db.query(Department).filter(
-            Department.pending_hod_member_id == member.id
+            _leads_pending_dept_filter(member.id)
         ).order_by(Department.name).all():
             if d.id not in _current_hod_ids:
-                hod_departments.append({"id": d.id, "name": d.name, "incoming": True})
+                hod_departments.append({"id": d.id, "name": d.name, "incoming": True,
+                                        "role": _dept_pending_role_for(d, member.id)})
 
         # Campaign joiner counts per HOD department (pending included), so the
         # dashboard can show "N joining for <year>" without a second request.
@@ -15482,8 +15525,8 @@ def portal_profile_full(request: Request, db: Session = Depends(get_db)):
             leadership_roles = []
 
     hod_departments = [
-        {"name": d.name}
-        for d in db.query(Department).filter(Department.hod_member_id == member.id).all()
+        {"name": d.name, "role": _dept_role_for(d, member.id)}
+        for d in db.query(Department).filter(_leads_dept_filter(member.id)).all()
     ]
     led_home_churches = [
         {"id": hc.id, "name": hc.name}
