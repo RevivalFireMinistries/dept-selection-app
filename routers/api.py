@@ -3831,9 +3831,21 @@ def _campaign_state(db: Session) -> dict:
     except (ValueError, TypeError):
         year = None
     # Phase: members may pick only while "selecting"; "review" means locked for
-    # approval, not yet published; "idle" means no cycle running.
-    phase = "selecting" if open_ else ("review" if review else "idle")
-    return {"open": open_, "year": year, "review": review, "phase": phase}
+    # approval, not yet published; "published" means this year's campaign went
+    # live (it IS the current live year and the cycle is closed) — nothing more
+    # to set up or publish; "idle" means no cycle running.
+    live_year = _current_live_year(db)
+    published = bool(year and not open_ and not review and year == live_year)
+    if published:
+        phase = "published"
+    elif open_:
+        phase = "selecting"
+    elif review:
+        phase = "review"
+    else:
+        phase = "idle"
+    return {"open": open_, "year": year, "review": review, "phase": phase,
+            "published": published, "live_year": live_year}
 
 
 def _validate_department_choice(db: Session, dept_ids: list) -> list:
@@ -4931,6 +4943,10 @@ def admin_selection_publish_request(request: Request = None, db: Session = Depen
     campaign_year = state["year"]
     if not campaign_year:
         raise HTTPException(status_code=400, detail="No active campaign year to publish")
+    if state.get("published"):
+        raise HTTPException(status_code=400,
+                            detail=f"{campaign_year} is already published and live. "
+                                   "Open a new cycle to publish a different year.")
     approved = db.query(DepartmentSelection).filter(
         DepartmentSelection.year == campaign_year, DepartmentSelection.status == "approved").count()
     if not approved:

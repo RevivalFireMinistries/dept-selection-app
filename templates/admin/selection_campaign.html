@@ -75,7 +75,7 @@
   </div>
 
   <!-- 2 · Selection rules -->
-  <div class="bg-white rounded-xl shadow p-6">
+  <div id="rulesCard" class="bg-white rounded-xl shadow p-6">
     <h3 class="text-lg font-semibold text-gray-900 mb-1">2 · Selection rules</h3>
     <p class="text-sm text-gray-500 mb-4">
       How many departments a member may choose in total, and how choices are capped within a group.
@@ -115,7 +115,9 @@
   <!-- Campaign controls -->
   <div class="bg-white rounded-xl shadow p-6">
     <h3 class="text-lg font-semibold text-gray-900 mb-4">Campaign</h3>
-    <div class="grid sm:grid-cols-3 gap-4 items-end">
+
+    <!-- Setup form: only while NOT published (nothing to set up once live) -->
+    <div id="campaignSetupForm" class="grid sm:grid-cols-3 gap-4 items-end">
       <div>
         <label class="block text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">Current live year</label>
         <div id="liveYear" class="text-2xl font-bold text-gray-900">—</div>
@@ -132,6 +134,19 @@
           class="flex-1 px-4 py-2 bg-amber-600 text-white rounded-lg hover:bg-amber-700 hidden">Start approval</button>
         <button id="reopenBtn" onclick="setCampaign(true)"
           class="flex-1 px-4 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 hidden">Reopen selections</button>
+      </div>
+    </div>
+
+    <!-- Published panel: the year is live — no re-setup, no re-publish -->
+    <div id="campaignPublishedPanel" class="hidden">
+      <div class="p-4 bg-indigo-50 border border-indigo-200 rounded-lg">
+        <p class="text-sm text-indigo-900"><strong><span id="pubLiveYear">—</span> is published and live.</strong></p>
+        <p class="text-xs text-indigo-700 mt-1">This is the active campaign. You can still add or remove members and departments below — those changes take effect immediately and the people affected (member, their leader &amp; vice, and admins) are emailed. There's nothing left to set up or publish for this year.</p>
+        <details class="mt-3">
+          <summary class="cursor-pointer text-xs font-medium text-indigo-700">Start a new year's cycle</summary>
+          <p class="text-[11px] text-indigo-600 mt-2">This begins a brand-new selection cycle for a future year. The current year stays live until you review and publish the new one.</p>
+          <button onclick="startNewCycle()" class="mt-2 px-3 py-1.5 text-xs bg-indigo-600 text-white rounded hover:bg-indigo-700">Open a new cycle →</button>
+        </details>
       </div>
     </div>
 
@@ -193,6 +208,14 @@
   <!-- Publish -->
   <div class="bg-white rounded-xl shadow p-6 border-2 border-rose-100">
     <h3 class="text-lg font-semibold text-gray-900 mb-2">Finalize &amp; publish</h3>
+
+    <!-- Published confirmation: nothing left to publish for this year -->
+    <div id="publishedConfirm" class="hidden mb-4 p-4 bg-indigo-50 border border-indigo-200 rounded-lg">
+      <p class="text-sm text-indigo-900"><strong><span id="publishedConfirmYear">—</span> is published and live.</strong> The approved selections are now the live assignments.</p>
+      <p class="text-xs text-indigo-700 mt-1">Nothing more to publish here. You can still cross-check the structure and resend emails below, and add or remove members/departments from the Setup tab.</p>
+    </div>
+
+    <div id="publishIntro">
     <p class="text-sm text-gray-600 mb-3">
       Publishing swaps in the approved selections as the live assignments for <span id="pubYear" class="font-semibold">—</span>.
       This is a <strong>fresh start</strong>: anyone who didn't make an approved selection is cleared from the live set
@@ -200,6 +223,7 @@
       staged incoming leaders take over now.
     </p>
     <div id="pubPreview" class="text-sm text-gray-700 mb-4"></div>
+    </div>
 
     <!-- Step 1 · cross-check with the downloads before publishing -->
     <div class="mb-4 p-3 bg-gray-50 border border-gray-200 rounded-lg">
@@ -214,8 +238,10 @@
     </div>
 
     <!-- Step 2 · two-person publish -->
+    <div id="publishStep2">
     <p class="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">Step 2 · Publish <span class="font-normal normal-case text-gray-400">(needs two admins)</span></p>
     <div id="pubActionArea" class="text-sm"></div>
+    </div>
 
     <!-- Resend leadership + outcome emails (recovery) -->
     <div class="mt-4 p-3 bg-gray-50 border border-gray-200 rounded-lg">
@@ -638,15 +664,45 @@ async function refresh() {
   } else if (phase === 'published') {
     badge.textContent = 'Published · ' + STATE.campaign_year;
     badge.className = 'px-3 py-1 rounded-full text-sm font-medium bg-indigo-100 text-indigo-700';
-    openBtn.textContent = 'Open new cycle'; openBtn.classList.remove('hidden');
+    // No lifecycle buttons here — the published panel offers "start a new cycle".
   } else {
     badge.textContent = STATE.campaign_year ? ('Ready · ' + STATE.campaign_year) : 'No campaign';
     badge.className = 'px-3 py-1 rounded-full text-sm font-medium bg-gray-100 text-gray-600';
     openBtn.textContent = 'Open selection'; openBtn.classList.remove('hidden');
   }
+  renderCampaignChrome(phase);
   renderPhaseSteps(phase);
   renderPublishActions();
   await Promise.all([loadProgress(), loadReviews(), loadPubPreview()]);
+}
+
+// Once published, the year is live: hide the setup form + rules and the
+// publish flow, and show the "this is the active year" panels. Admins can still
+// manage departments/members (and open a brand-new cycle on demand).
+function renderCampaignChrome(phase) {
+  const published = phase === 'published';
+  const yr = STATE.campaign_year || STATE.live_year || '';
+  const show = (id, visible) => { const el = document.getElementById(id); if (el) el.classList.toggle('hidden', !visible); };
+  // Setup tab
+  show('campaignSetupForm', !published);
+  show('campaignPublishedPanel', published);
+  show('rulesCard', !published);
+  const ly = document.getElementById('pubLiveYear'); if (ly) ly.textContent = yr;
+  // Publish tab
+  show('publishIntro', !published);
+  show('publishStep2', !published);
+  show('publishedConfirm', published);
+  const cy = document.getElementById('publishedConfirmYear'); if (cy) cy.textContent = yr;
+}
+
+// Deliberately reveal the setup form to begin a future year's cycle.
+function startNewCycle() {
+  const f = document.getElementById('campaignSetupForm'); if (f) f.classList.remove('hidden');
+  const p = document.getElementById('campaignPublishedPanel'); if (p) p.classList.add('hidden');
+  const r = document.getElementById('rulesCard'); if (r) r.classList.remove('hidden');
+  const ob = document.getElementById('openBtn'); if (ob) { ob.textContent = 'Open selection'; ob.classList.remove('hidden'); }
+  const y = document.getElementById('campaignYear');
+  if (y) { y.value = (STATE.live_year || new Date().getFullYear()) + 1; y.focus(); y.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
 }
 
 function renderPhaseSteps(phase) {
