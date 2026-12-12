@@ -6,7 +6,7 @@ import os
 import json
 import time
 from datetime import datetime
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from notifications.events import EventType, EMAIL_SUBJECTS
@@ -700,6 +700,111 @@ def get_email_subject(event_type: EventType, data: Dict[str, Any]) -> str:
         return subject_template
 
 
+# Tokens that identify a provider daily-cap / rate-limit rejection in the
+# error string rfm-notify surfaces (from Resend/SMTP). Matched case-insensitively.
+RATE_LIMIT_TOKENS = (
+    "429", "rate limit", "rate-limit", "rate_limit", "ratelimit",
+    "too many requests", "too many", "daily", "quota",
+    "limit reached", "limit exceeded", "exceeded your",
+)
+
+
+def is_rate_limit_error(error: Optional[str]) -> bool:
+    """True when an error string looks like a provider daily-cap / throttle —
+    the signal to stop for today and retry the remainder tomorrow."""
+    e = (error or "").lower()
+    return any(tok in e for tok in RATE_LIMIT_TOKENS)
+
+
+def build_idempotency_key(event_type: EventType, recipient: Dict[str, Any],
+                          idem_scope: Any = "") -> str:
+    """The portal's stable idempotency key for (event, recipient, occurrence).
+    Single source of truth so a later resend reproduces the SAME key the first
+    dispatch used — rfm-notify then replays an already-sent email instead of
+    delivering a duplicate."""
+    idem_id = recipient.get('id') or recipient.get('email')
+    key = f"portal:{event_type.value}:{idem_id}"
+    scope = str(idem_scope or '').strip()
+    if scope:
+        key = f"{key}:{scope}"
+    return key
+
+
+def _email_app_url() -> str:
+    """Resolve the public app URL for links in rendered emails (same precedence
+    dispatch_event uses)."""
+    app_url = os.getenv('RAILWAY_PUBLIC_DOMAIN')
+    if app_url and not app_url.startswith('http'):
+        app_url = f"https://{app_url}"
+    if not app_url:
+        app_url = os.getenv('APP_URL', '')
+    return (app_url or '').rstrip('/')
+
+
+def resend_email(
+    db: Session,
+    event_type: EventType,
+    data: Dict[str, Any],
+    recipient: Dict[str, Any],
+) -> Tuple[bool, Optional[str]]:
+    """Re-send ONE pre-rendered email through rfm-notify, reusing the first
+    dispatch's idempotency key (built from event + recipient + data['idem_scope']).
+    Email only — no push fan-out — so a recovery resend never re-fires push.
+    Respects the per-event email toggle and logs the attempt. Returns
+    (success, error); callers inspect error with is_rate_limit_error()."""
+    email = recipient.get('email')
+    if not email:
+        return False, "recipient has no email"
+
+    # Respect the admin's per-event email toggle (missing row = enabled).
+    try:
+        from models import NotificationConfig
+        cfg = db.query(NotificationConfig).filter(
+            NotificationConfig.event_type == event_type.value).first()
+        if cfg is not None and not cfg.email_enabled:
+            return False, f"{event_type.value} email disabled in settings"
+    except Exception as e:
+        print(f"[resend_email] toggle check failed for {event_type.value}: {e}")
+
+    from notifications.channels.rfm_notify import RfmNotifyChannel
+    channel = RfmNotifyChannel()
+    if not channel.is_configured():
+        return False, "rfm-notify not configured"
+
+    app_url = _email_app_url()
+    recipient_data = {**data}
+    recipient_data['recipient_name'] = recipient.get('name', '')
+    recipient_data['recipient_phone'] = recipient.get('phone', '')
+    recipient_data['recipient_email'] = email
+    recipient_data['app_url'] = app_url
+    if recipient.get('phone') and app_url:
+        recipient_data['rsvp_link'] = f"{app_url}/portal?phone={recipient.get('phone')}"
+
+    html_content = render_email_template(event_type, recipient_data)
+    subject = get_email_subject(event_type, recipient_data)
+    idempotency_key = build_idempotency_key(event_type, recipient, data.get('idem_scope'))
+
+    try:
+        success, error = channel.send(
+            email, subject, html_content,
+            event_code=event_type.value,
+            recipient_id=recipient.get('id'),
+            recipient_name=recipient.get('name'),
+            idempotency_key=idempotency_key,
+        )
+    except Exception as e:
+        success, error = False, str(e)
+
+    log_notification(
+        db, event_type, 'rfm-notify',
+        recipient_id=recipient.get('id'),
+        recipient_email=email,
+        status='sent' if success else 'failed',
+        error_message=None if success else (error or "rfm-notify failed"),
+    )
+    return success, error
+
+
 def dispatch_event(
     db: Session,
     event_type: EventType,
@@ -831,11 +936,8 @@ def dispatch_event(
         # fresh each occurrence while still deduping genuine retries. Without a
         # scope the key is stable per (event, recipient) — correct only for
         # one-shot events; recurring senders MUST pass idem_scope.
-        idem_id = recipient.get('id') or recipient_email
-        idem_scope = str(data.get('idem_scope') or '').strip()
-        idempotency_key = f"portal:{event_type.value}:{idem_id}"
-        if idem_scope:
-            idempotency_key = f"{idempotency_key}:{idem_scope}"
+        idempotency_key = build_idempotency_key(
+            event_type, recipient, data.get('idem_scope'))
 
         try:
             success, error = notify_channel.send(

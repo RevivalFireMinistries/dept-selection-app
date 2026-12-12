@@ -165,8 +165,63 @@ def start_scheduler():
         replace_existing=True,
     )
 
+    # Leadership email resend — runs daily at 08:45, AFTER the provider's daily
+    # cap has reset. Only does anything when a resend is pending (the admin
+    # kicked one off and it hit the 100/day cap); it then sends the next batch
+    # and clears the flag once everything is through.
+    scheduler.add_job(
+        resend_leadership_emails_job,
+        CronTrigger(hour=8, minute=45),
+        id="leadership_email_resend",
+        name="Leadership Email Resend (daily-cap continuation)",
+        replace_existing=True,
+    )
+
     scheduler.start()
     print(f"Scheduler started. Meeting reminders scheduled for {reminder_hour:02d}:{reminder_minute:02d} daily")
+
+
+def resend_leadership_emails_job() -> Dict[str, Any]:
+    """Continue a pending leadership-email resend across the provider's daily
+    cap. No-op unless Setting `leadershipResendYear` is set (admin started one).
+    Each run sends the next batch; clears the flag once a pass finishes without
+    hitting the cap, or after a 10-day backstop."""
+    db: Session = SessionLocal()
+    try:
+        from routers.api import (_resend_leadership_emails, _get_setting_value,
+                                  _set_setting_value)
+        year_s = (_get_setting_value(db, "leadershipResendYear", "") or "").strip()
+        if not year_s:
+            return {"ran": False, "reason": "no resend pending"}
+        try:
+            year = int(year_s)
+        except ValueError:
+            _set_setting_value(db, "leadershipResendYear", "")
+            db.commit()
+            return {"ran": False, "reason": f"bad year setting {year_s!r}"}
+
+        attempts = int(_get_setting_value(db, "leadershipResendAttempts", "0") or "0")
+        summary = _resend_leadership_emails(db, year)
+        attempts += 1
+        _set_setting_value(db, "leadershipResendAttempts", str(attempts))
+
+        finished = summary["done"] or attempts >= 10
+        if finished:
+            _set_setting_value(db, "leadershipResendYear", "")
+            print(f"[LeadershipResend] {year} finished after {attempts} day(s): {summary}")
+        else:
+            print(f"[LeadershipResend] {year} hit cap (attempt {attempts}): {summary} — retrying tomorrow")
+        db.commit()
+        return {"ran": True, "finished": finished, "attempts": attempts, **summary}
+    except Exception as exc:
+        print(f"[LeadershipResend] job failed: {exc}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"ran": False, "error": str(exc)}
+    finally:
+        db.close()
 
 
 def purge_expired_surveys() -> Dict[str, Any]:

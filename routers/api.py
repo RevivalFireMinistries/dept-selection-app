@@ -4733,6 +4733,44 @@ def admin_leadership_export_pdf(year: Optional[int] = Query(None),
     )
 
 
+@router.post("/admin/leadership/resend")
+def admin_leadership_resend(request: Request = None, db: Session = Depends(get_db)):
+    """Recovery resend of the published year's leader/vice congratulations and
+    member outcome emails — e.g. when they were dropped because the notification
+    routes weren't configured at publish time. Safe to run repeatedly: reuses
+    the original idempotency keys, so anyone who already received the email is
+    skipped by the notification service (no duplicates, no provider quota used).
+
+    Sends until the provider's daily cap (100/day) is hit, then flags the year
+    so the nightly job retries the remainder each morning until it's done."""
+    _require_committee_or_admin(request, db)
+    year = _current_live_year(db)
+    _set_setting_value(db, "leadershipResendYear", str(year))
+    _set_setting_value(db, "leadershipResendAttempts", "0")
+    db.commit()
+
+    summary = _resend_leadership_emails(db, year)
+    _set_setting_value(db, "leadershipResendAttempts", "1")
+    if summary["done"]:
+        _set_setting_value(db, "leadershipResendYear", "")
+    db.commit()
+
+    _log_admin_action(request, db, "leadership_resend", "settings", None,
+                      f"Resend {year}: ok={summary['ok']} failed={summary['failed']} "
+                      f"rate_limited={summary['rate_limited']} done={summary['done']}")
+    db.commit()
+    return {**summary, "attempts": 1, "pending": not summary["done"]}
+
+
+@router.get("/admin/leadership/resend/status")
+def admin_leadership_resend_status(request: Request = None, db: Session = Depends(get_db)):
+    """Is a leadership-email resend still working through the daily cap?"""
+    _require_committee_or_admin(request, db)
+    year_s = (_get_setting_value(db, "leadershipResendYear", "") or "").strip()
+    attempts = _get_setting_value(db, "leadershipResendAttempts", "0") or "0"
+    return {"pending": bool(year_s), "year": year_s or None, "attempts": int(attempts)}
+
+
 @router.put("/admin/selection/reviews/{selection_id}")
 def admin_selection_update_status(selection_id: int, data: dict = Body(...), request: Request = None, db: Session = Depends(get_db)):
     """Approve/reject a draft selection. Never touches the live set or central."""
@@ -5065,6 +5103,103 @@ def _execute_publish(request, db, background_tasks=None):
     }
 
 
+def _leadership_email_jobs(db, year):
+    """Build the publish-time email job list for `year`: one per member outcome
+    (SELECTION_FINALIZED) and one per active department leader/vice
+    (LEADER_APPOINTED). Each job is {event_type, data, recipient} with the
+    data carrying the SAME `idem_scope` the publish path used, so a resend
+    reproduces identical idempotency keys (no duplicate deliveries).
+    Shared by _publish_side_effects and _resend_leadership_emails."""
+    from notifications.events import EventType
+    jobs = []
+
+    # Member outcome emails (approved + not-approved).
+    outcome_rows = db.query(DepartmentSelection).options(
+        joinedload(DepartmentSelection.member),
+        joinedload(DepartmentSelection.department),
+    ).filter(DepartmentSelection.year == year,
+             DepartmentSelection.status.in_(("approved", "rejected"))).all()
+    by_member: Dict[int, dict] = {}
+    for s in outcome_rows:
+        if not s.member or not s.department:
+            continue
+        entry = by_member.setdefault(s.member_id, {"member": s.member, "approved": [], "rejected": []})
+        if s.status == "approved":
+            entry["approved"].append(s.department.name)
+        else:
+            entry["rejected"].append({"name": s.department.name, "note": s.admin_note or ""})
+    for mid, entry in sorted(by_member.items()):
+        member = entry["member"]
+        if not getattr(member, "email", None):
+            continue
+        jobs.append({
+            "event_type": EventType.SELECTION_FINALIZED,
+            "data": {
+                "year": str(year), "member_id": member.id,
+                "member_name": member.full_name, "member_email": member.email,
+                "member_phone": member.phone,
+                "approved_departments": sorted(entry["approved"]),
+                "rejected_items": sorted(entry["rejected"], key=lambda it: it["name"]),
+                "idem_scope": f"finalized:{year}",
+            },
+            "recipient": {"id": member.id, "email": member.email,
+                          "name": member.full_name, "phone": member.phone},
+        })
+
+    # Leader + vice congratulations (active departments only).
+    for dept in db.query(Department).options(
+        joinedload(Department.hod), joinedload(Department.vice)
+    ).filter(Department.is_active == True).order_by(Department.id).all():  # noqa: E712
+        for role, mem in (("leader", dept.hod), ("vice", dept.vice)):
+            if not mem or not getattr(mem, "email", None):
+                continue
+            jobs.append({
+                "event_type": EventType.LEADER_APPOINTED,
+                "data": {
+                    "member_id": mem.id, "member_name": mem.full_name,
+                    "member_email": mem.email, "member_phone": mem.phone,
+                    "department_name": dept.name, "role": role, "year": year,
+                    "idem_scope": f"leader-appointed:{year}:{dept.id}:{mem.id}:{role}",
+                },
+                "recipient": {"id": mem.id, "email": mem.email,
+                              "name": mem.full_name, "phone": mem.phone},
+            })
+    return jobs
+
+
+def _resend_leadership_emails(db, year):
+    """Recovery resend of the published year's leadership + outcome emails.
+
+    Re-fires every job from _leadership_email_jobs with its original
+    idempotency key. rfm-notify replays already-delivered ones for free (no
+    duplicate, no provider quota) and actually sends the ones that were
+    dropped. STOPS at the first provider rate-limit (the 100/day cap), leaving
+    the remainder for the next daily pass. Never touches the publish swap.
+
+    Returns {year, total, ok, failed, rate_limited, done}. `done` is True when
+    the pass finished without hitting the cap (nothing left to retry tomorrow)."""
+    from notifications.dispatcher import resend_email, is_rate_limit_error
+    jobs = _leadership_email_jobs(db, year)
+    ok = failed = rate_limited = 0
+    hit_cap = False
+    for job in jobs:
+        success, error = resend_email(db, job["event_type"], job["data"], job["recipient"])
+        if success:
+            ok += 1
+        elif is_rate_limit_error(error):
+            rate_limited += 1
+            hit_cap = True
+            print(f"[LeadershipResend] {year}: daily cap reached after {ok} sent — "
+                  f"stopping, will retry remainder tomorrow")
+            break
+        else:
+            failed += 1
+            print(f"[LeadershipResend] {year}: send failed ({job['event_type'].value} "
+                  f"→ {job['recipient'].get('email')}): {error}")
+    return {"year": year, "total": len(jobs), "ok": ok, "failed": failed,
+            "rate_limited": rate_limited, "done": not hit_cap}
+
+
 def _publish_side_effects(campaign_year, affected, changed_dept_ids):
     """Best-effort post-publish work on its OWN session (the request's is closed
     by the time a background task runs): central sync for affected members and
@@ -5088,62 +5223,19 @@ def _publish_side_effects(campaign_year, affected, changed_dept_ids):
             except Exception as e:
                 print(f"[publish side-effects] leadership sync failed for dept {dept_id}: {e}")
 
-        # Members' outcome emails (approved + not-approved).
+        # Members' outcome + leaders'/vices' congrats. Built from the shared
+        # job list so a later recovery resend reuses identical idempotency keys.
+        # dispatch_event (not resend_email) so push fan-out still fires here.
         try:
-            outcome_rows = db.query(DepartmentSelection).options(
-                joinedload(DepartmentSelection.member),
-                joinedload(DepartmentSelection.department),
-            ).filter(DepartmentSelection.year == campaign_year,
-                     DepartmentSelection.status.in_(("approved", "rejected"))).all()
-            by_member: Dict[int, dict] = {}
-            for s in outcome_rows:
-                if not s.member or not s.department:
-                    continue
-                entry = by_member.setdefault(s.member_id, {"member": s.member, "approved": [], "rejected": []})
-                if s.status == "approved":
-                    entry["approved"].append(s.department.name)
-                else:
-                    entry["rejected"].append({"name": s.department.name, "note": s.admin_note or ""})
-            for mid, entry in by_member.items():
-                member = entry["member"]
-                if not getattr(member, "email", None):
-                    continue
+            for job in _leadership_email_jobs(db, campaign_year):
                 try:
-                    dispatch_event(db, EventType.SELECTION_FINALIZED, {
-                        "year": str(campaign_year), "member_id": member.id,
-                        "member_name": member.full_name, "member_email": member.email,
-                        "member_phone": member.phone,
-                        "approved_departments": sorted(entry["approved"]),
-                        "rejected_items": sorted(entry["rejected"], key=lambda it: it["name"]),
-                        # Year-scoped: idempotent within a publish, distinct per year.
-                        "idem_scope": f"finalized:{campaign_year}",
-                    }, recipients=[{"id": member.id, "email": member.email,
-                                    "name": member.full_name, "phone": member.phone}])
+                    dispatch_event(db, job["event_type"], job["data"],
+                                   recipients=[job["recipient"]])
                 except Exception as e:
-                    print(f"[publish side-effects] outcome email failed for member {mid}: {e}")
+                    print(f"[publish side-effects] email failed "
+                          f"({job['event_type'].value} → {job['recipient'].get('email')}): {e}")
         except Exception as e:
-            print(f"[publish side-effects] outcome step failed: {e}")
-
-        # Congratulate every (active) department's leader + vice — idempotency-keyed.
-        try:
-            for dept in db.query(Department).options(
-                joinedload(Department.hod), joinedload(Department.vice)
-            ).filter(Department.is_active == True).all():  # noqa: E712
-                for role, mem in (("leader", dept.hod), ("vice", dept.vice)):
-                    if not mem or not getattr(mem, "email", None):
-                        continue
-                    try:
-                        dispatch_event(db, EventType.LEADER_APPOINTED, {
-                            "member_id": mem.id, "member_name": mem.full_name,
-                            "member_email": mem.email, "member_phone": mem.phone,
-                            "department_name": dept.name, "role": role, "year": campaign_year,
-                            "idem_scope": f"leader-appointed:{campaign_year}:{dept.id}:{mem.id}:{role}",
-                        }, recipients=[{"id": mem.id, "email": mem.email,
-                                        "name": mem.full_name, "phone": mem.phone}])
-                    except Exception as e:
-                        print(f"[publish side-effects] congrats failed dept {dept.id} {role}: {e}")
-        except Exception as e:
-            print(f"[publish side-effects] congrats step failed: {e}")
+            print(f"[publish side-effects] email step failed: {e}")
         db.commit()
     finally:
         db.close()
