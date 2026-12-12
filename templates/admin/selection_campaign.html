@@ -881,7 +881,7 @@ function renderPublishActions() {
         <p class="text-sm text-amber-800"><strong>Publish requested</strong> by ${escapeHtml(req.requested_by_name || 'an admin')}${when ? ' · ' + escapeHtml(when) : ''}.</p>
         <p class="text-xs text-amber-700 mt-1">A <strong>different admin</strong> must approve before it goes live. If you made this request, ask a colleague to approve it.</p>
         <div class="flex gap-2 mt-3 flex-wrap">
-          <button onclick="approvePublish()" class="px-4 py-2 bg-rose-600 text-white rounded-lg hover:bg-rose-700 text-sm">Approve &amp; publish</button>
+          <button onclick="approvePublish(this)" class="px-4 py-2 bg-rose-600 text-white rounded-lg hover:bg-rose-700 text-sm">Approve &amp; publish</button>
           <button onclick="cancelPublishRequest()" class="px-4 py-2 bg-gray-100 text-gray-700 rounded-lg hover:bg-gray-200 text-sm">Cancel request</button>
         </div>
       </div>`;
@@ -902,13 +902,20 @@ async function requestPublish() {
   await refresh();
 }
 
-async function approvePublish() {
+async function approvePublish(btn) {
   if (!confirm('Approve and publish now? This makes the new year live immediately and cannot be partially undone.')) return;
-  const res = await fetch('/api/admin/selection/publish/approve', { method: 'POST' });
-  const b = await res.json().catch(() => ({}));
-  if (!res.ok) { alert(b.detail || 'Could not approve publish'); return; }
-  alert(`Published ${b.year}: ${b.assignments} assignments across ${b.members_in} members; ${b.members_cleared} cleared; ${b.congratulated || 0} leaders/vices congratulated.`);
-  await refresh();
+  if (btn) { btn.disabled = true; btn.textContent = 'Publishing…'; }
+  try {
+    const res = await fetch('/api/admin/selection/publish/approve', { method: 'POST' });
+    const b = await res.json().catch(() => ({}));
+    if (!res.ok) { alert(b.detail || 'Could not approve publish'); return; }
+    alert(`Published ${b.year}: ${b.assignments} assignments across ${b.members_in} members; ${b.members_cleared} cleared. Confirmation emails and central sync are being sent in the background.`);
+  } catch (e) {
+    alert('Publish request failed to send — please check your connection and try again.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Approve & publish'; }
+    await refresh();
+  }
 }
 
 async function cancelPublishRequest() {

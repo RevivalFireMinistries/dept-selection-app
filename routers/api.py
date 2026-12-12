@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Body, Response, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Body, Response, Request, BackgroundTasks
 from fastapi.responses import StreamingResponse, JSONResponse
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func, or_, and_
@@ -4923,7 +4923,9 @@ def admin_selection_publish_cancel(request: Request = None, db: Session = Depend
 
 
 @router.post("/admin/selection/publish/approve")
-def admin_selection_publish_approve(request: Request = None, db: Session = Depends(get_db)):
+def admin_selection_publish_approve(request: Request = None,
+                                    background_tasks: BackgroundTasks = None,
+                                    db: Session = Depends(get_db)):
     """Step 2: a SECOND admin approves and it goes live. The approver must be a
     different admin than the requester (two-person rule)."""
     actor = _identified_admin(request, db)
@@ -4940,7 +4942,7 @@ def admin_selection_publish_approve(request: Request = None, db: Session = Depen
         db.commit()
         raise HTTPException(status_code=409,
                             detail="The campaign year changed since the request — request was cancelled. Please request publish again.")
-    result = _execute_publish(request, db)
+    result = _execute_publish(request, db, background_tasks)
     _clear_publish_request(db)
     db.commit()
     result["approved_by_name"] = actor.full_name
@@ -4948,11 +4950,13 @@ def admin_selection_publish_approve(request: Request = None, db: Session = Depen
     return result
 
 
-def _execute_publish(request, db):
+def _execute_publish(request, db, background_tasks=None):
     """Finalize & publish the campaign year: snapshot the outgoing year as
     history, then REPLACE the live member_departments with the approved campaign
     selections (fresh start — non-participants are cleared). Titles are untouched.
-    Idempotent for the same campaign year. Runs only after request+approve."""
+    Idempotent for the same campaign year. Runs only after request+approve. The
+    slow best-effort follow-up (central sync + emails) is deferred to a
+    background task so this returns promptly."""
     _require_committee_or_admin(request, db)
     state = _campaign_state(db)
     campaign_year = state["year"]
@@ -5032,116 +5036,117 @@ def _execute_publish(request, db):
     _set_setting_value(db, "publishedAt", now.isoformat())
     db.commit()
 
-    # 6. Central sync everyone whose live set changed (new OR cleared) — best-effort.
-    affected = prior_member_ids | new_member_ids
-    synced = 0
-    for mid in affected:
-        try:
-            _sync_member_departments_to_central(mid, db)
-            synced += 1
-        except Exception as e:
-            print(f"[selection publish] central sync failed for member {mid}: {e}")
-
-    # 7. Email each member their outcome: what was approved + what was not
-    #    approved (including replacements). Best-effort — never breaks publish.
-    notified = 0
-    try:
-        from notifications.dispatcher import dispatch_event
-        from notifications.events import EventType
-        outcome_rows = db.query(DepartmentSelection).options(
-            joinedload(DepartmentSelection.member),
-            joinedload(DepartmentSelection.department),
-        ).filter(
-            DepartmentSelection.year == campaign_year,
-            DepartmentSelection.status.in_(("approved", "rejected")),
-        ).all()
-        by_member: Dict[int, dict] = {}
-        for s in outcome_rows:
-            if not s.member or not s.department:
-                continue
-            entry = by_member.setdefault(s.member_id, {
-                "member": s.member, "approved": [], "rejected": []})
-            if s.status == "approved":
-                entry["approved"].append(s.department.name)
-            else:
-                entry["rejected"].append({"name": s.department.name, "note": s.admin_note or ""})
-        for mid, entry in by_member.items():
-            member = entry["member"]
-            if not getattr(member, "email", None):
-                continue
-            try:
-                dispatch_event(db, EventType.SELECTION_FINALIZED, {
-                    "year": str(campaign_year),
-                    "member_id": member.id,
-                    "member_name": member.full_name,
-                    "member_email": member.email,
-                    "member_phone": member.phone,
-                    "approved_departments": sorted(entry["approved"]),
-                    "rejected_items": sorted(entry["rejected"], key=lambda it: it["name"]),
-                }, recipients=[{
-                    "id": member.id, "email": member.email,
-                    "name": member.full_name, "phone": member.phone,
-                }])
-                notified += 1
-            except Exception as e:
-                print(f"[selection publish] outcome email failed for member {mid}: {e}")
-    except Exception as e:
-        print(f"[selection publish] outcome notification step failed: {e}")
-
-    # 8. Push the new leadership to central for departments whose leader/vice
-    #    changed at publish — best-effort (rfm-database owns leadership).
-    leadership_synced = 0
-    for dept_id in leadership_changed_depts:
-        try:
-            dept = db.query(Department).filter(Department.id == dept_id).first()
-            if dept:
-                _push_department_leadership_to_central(dept, db)
-                leadership_synced += 1
-        except Exception as e:
-            print(f"[selection publish] leadership central sync failed for dept {dept_id}: {e}")
-
-    # 9. Congratulate every leader and vice on their appointment — role-specific
-    #    wording, idempotency-keyed so re-publishing the same year can't re-send.
-    congratulated = 0
-    try:
-        from notifications.dispatcher import dispatch_event
-        from notifications.events import EventType
-        for dept in db.query(Department).options(
-            joinedload(Department.hod), joinedload(Department.vice)
-        ).filter(Department.is_active == True).all():  # noqa: E712 — don't congratulate dropped depts
-            for role, mem in (("leader", dept.hod), ("vice", dept.vice)):
-                if not mem or not getattr(mem, "email", None):
-                    continue
-                try:
-                    dispatch_event(db, EventType.LEADER_APPOINTED, {
-                        "member_id": mem.id,
-                        "member_name": mem.full_name,
-                        "member_email": mem.email,
-                        "member_phone": mem.phone,
-                        "department_name": dept.name,
-                        "role": role,
-                        "year": campaign_year,
-                        "idem_scope": f"leader-appointed:{campaign_year}:{dept.id}:{mem.id}:{role}",
-                    }, recipients=[{"id": mem.id, "email": mem.email,
-                                    "name": mem.full_name, "phone": mem.phone}])
-                    congratulated += 1
-                except Exception as e:
-                    print(f"[selection publish] congrats email failed dept {dept.id} {role}: {e}")
-    except Exception as e:
-        print(f"[selection publish] congrats step failed: {e}")
-
+    # The authoritative swap is committed. The remaining work — central sync for
+    # every affected member, plus outcome + congratulations emails — is slow
+    # (one external call each) and best-effort, so it runs in the BACKGROUND.
+    # Returning now means publish can't appear to "do nothing" because a gateway
+    # timed the request out mid-sync.
+    affected = sorted(prior_member_ids | new_member_ids)
+    members_cleared = len(prior_member_ids - new_member_ids)
     _log_admin_action(request, db, "selection_publish", "settings", None,
                       f"Published {campaign_year}: {len(approved)} assignments across {len(new_member_ids)} members; "
-                      f"snapshotted {outgoing_year}; {len(affected)} central syncs; {hod_changes} leadership changes; "
-                      f"{notified} outcome emails; {congratulated} congrats emails")
+                      f"snapshotted {outgoing_year}; {hod_changes} leadership changes; "
+                      f"{len(affected)} members to sync + emails queued (background)")
     db.commit()
+
+    side_args = (campaign_year, affected, list(leadership_changed_depts))
+    if background_tasks is not None:
+        background_tasks.add_task(_publish_side_effects, *side_args)
+        side_effects = "processing"
+    else:
+        _publish_side_effects(*side_args)  # synchronous fallback (scripts/tests w/o bg)
+        side_effects = "done"
+
     return {
         "success": True, "year": campaign_year,
         "assignments": len(approved), "members_in": len(new_member_ids),
-        "members_cleared": len(prior_member_ids - new_member_ids),
-        "central_synced": synced, "hod_changes": hod_changes, "members_notified": notified,
-        "leadership_synced": leadership_synced, "congratulated": congratulated,
+        "members_cleared": members_cleared, "hod_changes": hod_changes,
+        "side_effects": side_effects,
     }
+
+
+def _publish_side_effects(campaign_year, affected, changed_dept_ids):
+    """Best-effort post-publish work on its OWN session (the request's is closed
+    by the time a background task runs): central sync for affected members and
+    changed departments, members' outcome emails, and leaders'/vices' congrats.
+    Never raises — each piece is isolated so one failure can't stop the rest."""
+    from database import SessionLocal
+    from notifications.dispatcher import dispatch_event
+    from notifications.events import EventType
+    db = SessionLocal()
+    try:
+        for mid in affected:
+            try:
+                _sync_member_departments_to_central(mid, db)
+            except Exception as e:
+                print(f"[publish side-effects] central sync failed for member {mid}: {e}")
+        for dept_id in changed_dept_ids:
+            try:
+                dept = db.query(Department).filter(Department.id == dept_id).first()
+                if dept:
+                    _push_department_leadership_to_central(dept, db)
+            except Exception as e:
+                print(f"[publish side-effects] leadership sync failed for dept {dept_id}: {e}")
+
+        # Members' outcome emails (approved + not-approved).
+        try:
+            outcome_rows = db.query(DepartmentSelection).options(
+                joinedload(DepartmentSelection.member),
+                joinedload(DepartmentSelection.department),
+            ).filter(DepartmentSelection.year == campaign_year,
+                     DepartmentSelection.status.in_(("approved", "rejected"))).all()
+            by_member: Dict[int, dict] = {}
+            for s in outcome_rows:
+                if not s.member or not s.department:
+                    continue
+                entry = by_member.setdefault(s.member_id, {"member": s.member, "approved": [], "rejected": []})
+                if s.status == "approved":
+                    entry["approved"].append(s.department.name)
+                else:
+                    entry["rejected"].append({"name": s.department.name, "note": s.admin_note or ""})
+            for mid, entry in by_member.items():
+                member = entry["member"]
+                if not getattr(member, "email", None):
+                    continue
+                try:
+                    dispatch_event(db, EventType.SELECTION_FINALIZED, {
+                        "year": str(campaign_year), "member_id": member.id,
+                        "member_name": member.full_name, "member_email": member.email,
+                        "member_phone": member.phone,
+                        "approved_departments": sorted(entry["approved"]),
+                        "rejected_items": sorted(entry["rejected"], key=lambda it: it["name"]),
+                        # Year-scoped: idempotent within a publish, distinct per year.
+                        "idem_scope": f"finalized:{campaign_year}",
+                    }, recipients=[{"id": member.id, "email": member.email,
+                                    "name": member.full_name, "phone": member.phone}])
+                except Exception as e:
+                    print(f"[publish side-effects] outcome email failed for member {mid}: {e}")
+        except Exception as e:
+            print(f"[publish side-effects] outcome step failed: {e}")
+
+        # Congratulate every (active) department's leader + vice — idempotency-keyed.
+        try:
+            for dept in db.query(Department).options(
+                joinedload(Department.hod), joinedload(Department.vice)
+            ).filter(Department.is_active == True).all():  # noqa: E712
+                for role, mem in (("leader", dept.hod), ("vice", dept.vice)):
+                    if not mem or not getattr(mem, "email", None):
+                        continue
+                    try:
+                        dispatch_event(db, EventType.LEADER_APPOINTED, {
+                            "member_id": mem.id, "member_name": mem.full_name,
+                            "member_email": mem.email, "member_phone": mem.phone,
+                            "department_name": dept.name, "role": role, "year": campaign_year,
+                            "idem_scope": f"leader-appointed:{campaign_year}:{dept.id}:{mem.id}:{role}",
+                        }, recipients=[{"id": mem.id, "email": mem.email,
+                                        "name": mem.full_name, "phone": mem.phone}])
+                    except Exception as e:
+                        print(f"[publish side-effects] congrats failed dept {dept.id} {role}: {e}")
+        except Exception as e:
+            print(f"[publish side-effects] congrats step failed: {e}")
+        db.commit()
+    finally:
+        db.close()
 
 
 @router.get("/admin/members/{member_id}/service-history")

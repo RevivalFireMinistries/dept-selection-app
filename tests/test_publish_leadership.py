@@ -59,7 +59,9 @@ def test_publish_applies_vice_snapshots_history_and_congratulates(
         r = client.post("/api/admin/selection/publish/approve")
         assert r.status_code == 200, r.text
         body = r.json()
-        assert body["congratulated"] >= 2
+        assert body["year"] == 2031
+        # side-effects (emails/sync) run in a background task the TestClient
+        # executes before returning, so the captured events below are populated.
 
         # Staged leader + vice applied; staging cleared.
         db.refresh(dept)
